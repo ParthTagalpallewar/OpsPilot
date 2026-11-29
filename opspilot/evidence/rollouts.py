@@ -38,8 +38,6 @@ class ReplicaSetExport(BaseModel):
 def import_rollouts(
     source: Path, directory: Path, *, namespace: str, deployment: str, service: str
 ) -> Path:
-    if service not in {"ad", "email"}:
-        raise ValueError("Rollout capture supports the Ad and Email resource scenarios")
     with source.open("rb") as stream:
         raw = stream.read(MAX_EXPORT_BYTES + 1)
     if len(raw) > MAX_EXPORT_BYTES:

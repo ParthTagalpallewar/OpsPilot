@@ -1,23 +1,19 @@
 {
     "version": "0.2.0",
-    "configurations": [
-        
+    "compounds": [
         {
-            "name": "OpsPilot: CLI Replay",
-            "type": "debugpy",
-            "request": "launch",
-            "program": "${workspaceFolder}/.venv/bin/opspilot",
-            "args": [
-                "replay",
-                "ad-high-cpu"
+            "name": "Phase 1: API + Worker + MCP",
+            "configurations": [
+                "OpsPilot: API",
+                "OpsPilot: Worker",
+                "OpsPilot: MCP"
             ],
-            "cwd": "${workspaceFolder}",
-            "envFile": "${workspaceFolder}/.env",
-            "console": "integratedTerminal",
-            "justMyCode": true
-        },
+            "stopAll": true
+        }
+    ],
+    "configurations": [
         {
-            "name": "OpsPilot: Local API",
+            "name": "OpsPilot: API",
             "type": "debugpy",
             "request": "launch",
             "python": "${workspaceFolder}/.venv/bin/python",
@@ -31,6 +27,10 @@
                 "8000"
             ],
             "cwd": "${workspaceFolder}",
+            "env": {
+                "OPSPILOT_DATABASE_DSN": "postgresql://opspilot:opspilot_dev_password@127.0.0.1:5432/opspilot",
+                "OPSPILOT_INGESTION_LAG_SECONDS": "120"
+            },
             "console": "integratedTerminal",
             "justMyCode": true
         },
@@ -38,11 +38,34 @@
             "name": "OpsPilot: Worker",
             "type": "debugpy",
             "request": "launch",
+            "python": "${workspaceFolder}/.venv/bin/python",
             "module": "opspilot.apps.worker.main",
+            "cwd": "${workspaceFolder}",
+            "env": {
+                "OPSPILOT_DATABASE_DSN": "postgresql://opspilot:opspilot_dev_password@127.0.0.1:5432/opspilot",
+                "OPSPILOT_MCP_URL": "http://127.0.0.1:8001/mcp"
+            },
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "OpsPilot: MCP",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "module": "uvicorn",
             "args": [
-                "--once"
+                "opspilot.apps.mcp.main:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8001"
             ],
             "cwd": "${workspaceFolder}",
+            "env": {
+                "OPSPILOT_PROMETHEUS_URL": "http://127.0.0.1:9090",
+                "OPSPILOT_MCP_ALLOWED_HOSTS": "127.0.0.1:8001"
+            },
             "console": "integratedTerminal",
             "justMyCode": true
         }

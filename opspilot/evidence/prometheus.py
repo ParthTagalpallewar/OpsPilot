@@ -1,4 +1,4 @@
-"""Freeze a read-only Prometheus comparison and replay its observations."""
+"""Capture and compare bounded Prometheus time windows."""
 
 import json
 import math

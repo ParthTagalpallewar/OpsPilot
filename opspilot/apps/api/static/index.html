@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OpsPilot investigation</title>
+    <style>
+      :root {
+        font: 16px/1.5 system-ui, sans-serif;
+        color: #172b4d;
+        background: #f4f7fb;
+      }
+      main {
+        max-width: 820px;
+        margin: 48px auto;
+        padding: 0 20px;
+      }
+      section {
+        background: white;
+        border: 1px solid #dfe6ef;
+        border-radius: 12px;
+        padding: 24px;
+        margin: 16px 0;
+      }
+      label {
+        display: block;
+        font-weight: 600;
+      }
+      textarea {
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 90px;
+        padding: 12px;
+        border: 1px solid #bbc8d8;
+        border-radius: 8px;
+        font: inherit;
+      }
+      input {
+        margin-top: 6px;
+        padding: 8px;
+        border: 1px solid #bbc8d8;
+        border-radius: 6px;
+        font: inherit;
+      }
+      button {
+        margin-top: 12px;
+        padding: 11px 18px;
+        border: 0;
+        border-radius: 8px;
+        background: #175cd3;
+        color: white;
+        font: inherit;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      .muted {
+        color: #526174;
+      }
+      .error {
+        color: #b42318;
+      }
+      .evidence {
+        display: block;
+        margin-top: 8px;
+      }
+      time {
+        overflow-wrap: anywhere;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>OpsPilot</h1>
+      <p class="muted">
+        Ask why something happened. Phase 1 investigates checkout request errors.
+      </p>
+      <section>
+        <form id="form">
+          <label for="question">What happened?</label>
+          <textarea
+            id="question"
+            required
+            maxlength="10000"
+            placeholder="Why did checkout fail 20 minutes ago?"
+          ></textarea>
+          <p>
+            <label for="time">Incident time (optional)</label>
+            <input id="time" type="datetime-local" />
+            <span class="muted">Leave blank to use the time you submit.</span>
+          </p>
+          <button id="submit" type="submit">Investigate</button>
+        </form>
+        <p id="message" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="result" hidden aria-live="polite">
+        <h2>Investigation</h2>
+        <div id="details"></div>
+        <h3>Report</h3>
+        <p id="summary"></p>
+        <div id="evidence"></div>
+      </section>
+    </main>
+    <script>
+      const form = document.querySelector("#form");
+      const submit = document.querySelector("#submit");
+      const message = document.querySelector("#message");
+      const result = document.querySelector("#result");
+
+      function windows(run, kind) {
+        const plural = run[kind];
+        if (plural) return plural;
+        const prefix = kind === "baseline" ? "baseline" : "incident";
+        return [run[`${prefix}_start`], run[`${prefix}_end`]];
+      }
+
+      function addDetail(label, value) {
+        const row = document.createElement("p");
+        row.textContent = `${label}: ${value}`;
+        document.querySelector("#details").append(row);
+      }
+
+      function show(run) {
+        result.hidden = false;
+        document.querySelector("#details").replaceChildren();
+        document.querySelector("#evidence").replaceChildren();
+        if (run.investigation_id) {
+          history.replaceState(
+            null,
+            "",
+            `/chat?investigation_id=${encodeURIComponent(run.investigation_id)}`
+          );
+        }
+        addDetail("Status", run.status);
+        addDetail("Baseline", windows(run, "baseline").join(" – "));
+        addDetail("Incident", windows(run, "incident").join(" – "));
+        if (run.anchor_source === "request_time") {
+          addDetail("Time choice", "Using the time the request was submitted.");
+        }
+
+        document.querySelector("#summary").textContent =
+          run.report?.summary || run.report?.message ||
+          (run.status === "queued" || run.status === "running"
+            ? "The worker is investigating…"
+            : "No report is available.");
+
+        if (run.status === "queued" || run.status === "running") {
+          window.setTimeout(() => refreshRun(run.investigation_id), 1500);
+          return;
+        }
+        for (const evidence of run.evidence || []) {
+          const link = document.createElement("a");
+          link.className = "evidence";
+          link.href = `/v1/investigations/${encodeURIComponent(run.investigation_id)}` +
+            `/evidence/${encodeURIComponent(evidence.id)}`;
+          link.textContent = `Open evidence ${evidence.id}`;
+          link.target = "_blank";
+          link.rel = "noopener";
+          document.querySelector("#evidence").append(link);
+        }
+      }
+
+      async function refreshRun(id) {
+        try {
+          const response = await fetch(
+            `/v1/investigations/${encodeURIComponent(id)}`
+          );
+          if (!response.ok) throw new Error("Could not reload this investigation.");
+          show(await response.json());
+        } catch (error) {
+          message.className = "error";
+          message.textContent = error.message;
+        }
+      }
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        message.className = "";
+        message.textContent = "Submitting…";
+        const body = { question: document.querySelector("#question").value };
+        const time = document.querySelector("#time").value;
+        if (time) body.occurred_at = new Date(time).toISOString();
+
+        const serialized = JSON.stringify(body);
+        const pending = JSON.parse(
+          sessionStorage.getItem("opspilot-pending-submission") || "null"
+        );
+        const key = pending?.body === serialized ? pending.key : crypto.randomUUID();
+        sessionStorage.setItem(
+          "opspilot-pending-submission",
+          JSON.stringify({ key, body: serialized })
+        );
+
+        try {
+          const response = await fetch("/v1/chat", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Idempotency-Key": key,
+            },
+            body: serialized,
+          });
+          const document = await response.json();
+          if (!response.ok) {
+            sessionStorage.removeItem("opspilot-pending-submission");
+            throw new Error(document.detail || "Request failed.");
+          }
+          sessionStorage.removeItem("opspilot-pending-submission");
+          message.textContent = "Investigation accepted.";
+          show(document);
+        } catch (error) {
+          message.className = "error";
+          message.textContent = error instanceof TypeError
+            ? "Network problem. Submit the same question again to safely retry."
+            : error.message;
+        } finally {
+          submit.disabled = false;
+        }
+      });
+
+      const existingId = new URLSearchParams(location.search).get("investigation_id");
+      if (existingId) {
+        message.textContent = "Loading saved investigation…";
+        refreshRun(existingId);
+      }
+    </script>
+  </body>
+</html>

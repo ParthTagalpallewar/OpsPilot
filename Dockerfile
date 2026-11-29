@@ -9,22 +9,15 @@ ENV UV_PYTHON_DOWNLOADS=never \
     UV_LINK_MODE=copy \
     PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
-    OPSPILOT_DB=/data/opspilot.sqlite3 \
-    OPSPILOT_CAPTURES=/app/testbed/scenarios
+    OPSPILOT_DATABASE_DSN=postgresql://opspilot:opspilot_dev_password@postgres:5432/opspilot
 
-ARG OPSPILOT_SHARED=0
 COPY pyproject.toml uv.lock README.md ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    set --; \
-    if [ "$OPSPILOT_SHARED" = 1 ]; then set -- --extra postgres --extra redis; fi; \
-    uv sync --locked --no-dev --no-install-project "$@"
+    uv sync --locked --no-dev --no-install-project --extra postgres
 COPY opspilot ./opspilot
-COPY testbed ./testbed
+COPY migrations ./migrations
 RUN --mount=type=cache,target=/root/.cache/uv \
-    set --; \
-    if [ "$OPSPILOT_SHARED" = 1 ]; then set -- --extra postgres --extra redis; fi; \
-    uv sync --locked --no-dev --no-editable "$@" \
-    && chmod -R a+rX /app/testbed \
+    uv sync --locked --no-dev --no-editable --extra postgres \
     && groupadd --gid 10001 opspilot \
     && useradd --uid 10001 --gid 10001 --no-create-home opspilot \
     && install -d -o 10001 -g 10001 /data

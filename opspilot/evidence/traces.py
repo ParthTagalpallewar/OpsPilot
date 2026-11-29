@@ -86,14 +86,14 @@ def read_jaeger(base_url: str, route: str) -> bytes:
 
 
 def discover_payment_trace(
-    base_url: str, alert_time: datetime, path: Path
+    base_url: str, incident_time: datetime, path: Path
 ) -> str | None:
-    start = alert_time - timedelta(minutes=10)
+    start = incident_time - timedelta(minutes=10)
     query = urlencode(
         {
             "query.serviceName": "payment",
             "query.startTimeMin": start.isoformat(),
-            "query.startTimeMax": alert_time.isoformat(),
+            "query.startTimeMax": incident_time.isoformat(),
             "query.searchDepth": 20,
         }
     )
@@ -115,7 +115,7 @@ def discover_payment_trace(
         if not chunk.strip():
             continue
         spans = extract_failed_spans(
-            chunk, path, "payment", as_of=alert_time, started_after=start
+            chunk, path, "payment", as_of=incident_time, started_after=start
         )
         candidates.update(span["trace_id"] for span in spans)
     return min(candidates, default=None)

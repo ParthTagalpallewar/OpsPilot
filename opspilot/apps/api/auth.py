@@ -10,7 +10,7 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, SecretStr, TypeAdapter
 
-Role = Literal["operator", "reviewer", "webhook"]
+Role = Literal["operator", "reviewer"]
 bearer = HTTPBearer(auto_error=False)
 
 

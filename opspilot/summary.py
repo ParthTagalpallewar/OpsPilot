@@ -1,4 +1,4 @@
-"""Render a cited replay report as Markdown for incident channels and tickets."""
+"""Render a saved, evidence-cited investigation report as Markdown."""
 
 import re
 
@@ -32,6 +32,46 @@ def hypothesis_lines(hypothesis: dict) -> list[str]:
     ]
 
 
+def payment_findings(report: dict) -> tuple[list[str], set[str]]:
+    lines = []
+    covered = set()
+    rates = {}
+    for record in report["evidence"]:
+        if (
+            record.get("type") == "log_cluster"
+            and (record.get("message") or "").strip()
+        ):
+            count = record.get("count", 1)
+            label = "log entry" if count == 1 else "log entries"
+            lines.append(
+                f"- {text(record['message'])} "
+                f"({count} {text(record.get('severity', 'payment'))} {label}, "
+                f"{code(record['id'])})"
+            )
+            covered.add(record["id"])
+        if record.get("metric") == "payment_failure_percent":
+            rates[record.get("phase")] = record
+
+    rate_rows = []
+    for phase, label in (("baseline", "Before alert"), ("fault", "Incident window")):
+        record = rates.get(phase)
+        if record and record.get("mean") is not None:
+            rate_rows.append(
+                f"| {label} | {record['mean']:.2f}% | {code(record['id'])} |"
+            )
+            covered.add(record["id"])
+    if rate_rows:
+        lines += [
+            "",
+            "### Payment failure rate",
+            "",
+            "| Window | Mean sampled rate | Evidence |",
+            "|---|---:|---|",
+            *rate_rows,
+        ]
+    return lines, covered
+
+
 def render_markdown(report: dict, *, title: str | None = None) -> str:
     lines = [
         f"# Incident report: {text(report['scenario'])} ({text(report['service'])})"
@@ -40,21 +80,16 @@ def render_markdown(report: dict, *, title: str | None = None) -> str:
         lines += ["", f"**Incident:** {text(title)}"]
     if report.get("as_of"):
         lines += ["", f"> Evidence visible as of {text(report['as_of'])}."]
-    if report.get("coverage") == "partial":
-        sources = ", ".join(
-            f"{text(issue['source'])} ({text(issue['reason'])})"
-            for issue in report.get("source_issues", [])
-        )
-        lines += ["", f"> Partial coverage. Unavailable sources: {sources}."]
+    payment = report["scenario"] == "payment-failure"
+    covered = set()
+    if payment:
+        findings, covered = payment_findings(report)
+        if findings:
+            lines += ["", "## Findings", "", *findings]
 
     hypothesis = report["hypothesis"]
-    lines += ["", "## Leading hypothesis", ""]
-    if hypothesis is None:
-        lines.append(
-            "No hypothesis. The evidence does not support attributing a cause."
-        )
-    else:
-        lines += hypothesis_lines(hypothesis)
+    if hypothesis:
+        lines += ["", "## Leading hypothesis", "", *hypothesis_lines(hypothesis)]
     others = [item for item in report["hypotheses"] if item != hypothesis]
     if others:
         lines += ["", "## Other hypotheses", ""]
@@ -65,10 +100,24 @@ def render_markdown(report: dict, *, title: str | None = None) -> str:
         ]
 
     sections = (
-        ("Observations", report["observations"]),
-        ("Runbook guidance", report.get("guidance", [])),
+        (
+            "Observations",
+            [
+                claim
+                for claim in report["observations"]
+                if not (
+                    len(claim["evidence_ids"]) == 1
+                    and claim["evidence_ids"][0] in covered
+                    and (
+                        claim["statement"].startswith("Captured ")
+                        or "mean sampled Payment failure rate was" in claim["statement"]
+                    )
+                )
+            ],
+        ),
     )
     for heading, claims in sections:
+        claims = [claim for claim in claims if (claim.get("statement") or "").strip()]
         if claims:
             lines += ["", f"## {heading}", ""]
             lines += [
@@ -77,22 +126,31 @@ def render_markdown(report: dict, *, title: str | None = None) -> str:
             ]
 
     explanation = report.get("model_explanation")
-    if explanation is not None:
+    if (
+        explanation
+        and explanation.get("status") == "generated"
+        and explanation.get("statement")
+    ):
         lines += ["", "## Model explanation", ""]
-        if explanation["status"] == "generated":
-            lines.append(
-                f"{text(explanation['statement'])} "
-                f"({citations(explanation['evidence_ids'])}; "
-                f"model {text(explanation['model'])})"
-            )
-        else:
-            lines.append(f"Not generated: {text(explanation['status'])}.")
+        lines.append(
+            f"{text(explanation['statement'])} "
+            f"({citations(explanation['evidence_ids'])}; "
+            f"model {text(explanation['model'])})"
+        )
 
-    lines += ["", "## Limitation", "", text(report["limitation"])]
+    if (report.get("limitation") or "").strip() and not (
+        payment
+        and covered
+        and report["limitation"] == "The mean of sampled rates is a window summary."
+    ):
+        lines += ["", "## Limitation", "", text(report["limitation"])]
+    evidence = [record for record in report["evidence"] if record["id"] not in covered]
+    if not evidence:
+        return "\n".join(lines) + "\n"
     lines += ["", "## Evidence", "", "| ID | Kind | Source |", "|---|---|---|"]
     lines += [
         f"| {code(record['id'])} | {code(record.get('type') or record.get('metric'))} "
         f"| {code(record.get('source', '-'))} |"
-        for record in report["evidence"]
+        for record in evidence
     ]
     return "\n".join(lines) + "\n"

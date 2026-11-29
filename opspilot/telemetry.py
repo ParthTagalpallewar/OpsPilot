@@ -1,5 +1,4 @@
-"""OpenTelemetry setup shared by the CLI, API, and worker."""
-"""The tracer in telemetry.py tracks OpsPilot’s own execution. The otlp mode in that file sends those spans out over HTTP."""
+"""Configure tracing for OpsPilot's own API, worker, and MCP execution."""
 
 import base64
 import os
@@ -38,6 +37,11 @@ def langfuse_export_config() -> tuple[str, dict[str, str]]:
         "Authorization": f"Basic {encoded}",
         "x-langfuse-ingestion-version": "4",
     }
+
+
+"""
+manages output or logs and duration it takes for span and incident.
+"""
 
 
 def configure_tracing() -> None:
