@@ -1,7 +1,9 @@
 # Phase 2 LLD: Recoverable Investigations
 
 **Status:** Implemented on phase_2 and manually verified against disposable PostgreSQL; this document records the design contract.
-**Depends on:** Phase 1 implementation and schema (`001_phase1.sql`).  
+
+**Depends on:** Phase 1 implementation and schema (`001_phase1.sql`).
+
 **Purpose:** Make queued investigations recoverable after worker crashes, safe with multiple workers, visible while running, and editable through a new time-window run.
 
 ## 1. Phase 2 goal
@@ -555,4 +557,3 @@ No destructive reset is part of this phase. Rollback should normally be an appli
 - The existing events URL serves JSON for ordinary requests and resumable SSE when `Accept: text/event-stream` is sent. SSE resumes through `Last-Event-ID`.
 - Creating a window revision cancels ready/retryable older runs and requests cancellation of running older runs in the same root chain. Terminal runs remain unchanged.
 - Phase 2 retains progress events; introduce retention only with a documented cursor-expiration and snapshot-recovery behavior.
-
