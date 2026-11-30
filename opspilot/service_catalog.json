@@ -4,7 +4,7 @@
     {
       "id": "checkout",
       "display_name": "Checkout",
-      "aliases": ["checkout", "checkout service", "checkoutservice"],
+      "aliases": ["checkout", "checkout service", "checkoutservice", "check out service", "check-out"],
       "prometheus_service_name": "checkout",
       "jaeger_service_name": "checkout",
       "loki_service_label": "service_name",

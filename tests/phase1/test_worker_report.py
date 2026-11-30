@@ -16,6 +16,17 @@ def test_deterministic_planner_routes_supported_question_only():
     }
 
 
+def test_spaced_checkout_service_routes_to_checkout():
+    assert select_tool("why check out service i not working") == {
+        "service": "checkout",
+        "intent": "request_error_rate",
+    }
+    assert select_tool("Can you check out why payment is slow?") == {
+        "service": "payment",
+        "intent": "latency_p95",
+    }
+
+
 def test_report_compares_rates_and_cites_both_windows():
     anchor = datetime(2026, 11, 30, 10, 20, tzinfo=UTC)
     run = {

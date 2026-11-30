@@ -188,7 +188,9 @@
       }
       .status[data-status="running"] .dot { background: var(--signal); animation: pulse 1.7s ease-in-out infinite; }
       .status[data-status="failed"], .status[data-status="cancelled"] { color: var(--error); }
-      .status[data-status="retrying"], .status[data-status="cancel_requested"] { color: var(--attention); }
+      .status[data-status="retrying"], .status[data-status="cancel_requested"],
+      .status[data-status="needs_clarification"] { color: var(--attention); }
+      .status[data-status="needs_clarification"] .dot { background: currentColor; }
       @keyframes pulse { 50% { opacity: .38; } }
       .context-empty { margin-top: 11px; }
       .timeline { list-style: none; margin: 13px 0 0; padding: 0; max-height: 420px; overflow-y: auto; }
@@ -294,9 +296,11 @@
               <div class="report-heading"><h2 id="report-title">Investigation report</h2></div>
               <div class="question-bubble" id="run-question" hidden><strong>You</strong><span id="run-question-text"></span></div>
               <p id="summary" role="status"></p>
+              <p class="muted" id="clarification-help" hidden>Name the service in your question, for example “Why did checkout fail?”</p>
               <div id="evidence"></div>
               <p class="muted" id="limitations"></p>
               <div class="report-footer">
+                <button class="secondary" id="edit-question" type="button" hidden>Edit and retry</button>
                 <button class="secondary" id="cancel" type="button" hidden>Cancel investigation</button>
                 <details class="revision-panel" id="revision-box" hidden>
                   <summary>Investigate a different time window</summary>
@@ -362,6 +366,7 @@
       const submit = document.querySelector("#submit");
       const message = document.querySelector("#message");
       const result = document.querySelector("#result");
+      const editQuestionButton = document.querySelector("#edit-question");
       const cancelButton = document.querySelector("#cancel");
       const revisionBox = document.querySelector("#revision-box");
       const accessToken = document.querySelector("#access-token");
@@ -400,10 +405,10 @@
       systemTheme.addEventListener("change", updateThemeControl);
       updateThemeControl();
 
-      function setStatus(status) {
+      function setStatus(status, displayedStatus = status) {
         runStatus = status;
-        document.querySelector("#run-status").dataset.status = status;
-        document.querySelector("#run-status-text").textContent = status.replaceAll("_", " ");
+        document.querySelector("#run-status").dataset.status = displayedStatus;
+        document.querySelector("#run-status-text").textContent = displayedStatus.replaceAll("_", " ");
       }
 
       function setMessage(text, isError = false) {
@@ -421,6 +426,11 @@
           question.value = button.querySelector("strong").textContent;
           question.focus();
         });
+      });
+      editQuestionButton.addEventListener("click", () => {
+        question.value = document.querySelector("#run-question-text").textContent;
+        question.focus();
+        setMessage("");
       });
       document.querySelector("#new-run").addEventListener("click", () => {
         activeStream?.controller.abort();
@@ -565,9 +575,15 @@
       }
 
       function show(run) {
+        const needsClarification = run.report?.outcome === "unsupported";
         result.hidden = false;
         welcome.hidden = true;
-        document.querySelector("#examples").hidden = true;
+        document.querySelector("#examples").hidden = !needsClarification;
+        document.querySelector("#report-title").textContent = needsClarification
+          ? "Question needs clarification"
+          : "Investigation report";
+        document.querySelector("#clarification-help").hidden = !needsClarification;
+        editQuestionButton.hidden = !needsClarification || !run.question;
         document.querySelector("#details-empty").hidden = true;
         document.querySelector("#run-question").hidden = !run.question;
         document.querySelector("#run-question-text").textContent = run.question || "";
@@ -591,7 +607,7 @@
             `/chat?investigation_id=${encodeURIComponent(run.investigation_id)}`
           );
         }
-        setStatus(run.status);
+        setStatus(run.status, needsClarification ? "needs_clarification" : run.status);
         if (run.revision !== undefined) addDetail("Revision", run.revision);
         if (run.attempt !== undefined && run.max_attempts !== undefined) {
           addDetail("Attempt", `${run.attempt} / ${run.max_attempts}`);
@@ -642,7 +658,7 @@
 
         const terminal = terminalStatuses.has(run.status);
         cancelButton.hidden = terminal || run.status === "cancel_requested";
-        revisionBox.hidden = false;
+        revisionBox.hidden = needsClarification;
         if (activeStream?.id !== run.investigation_id) {
           activeStream?.controller.abort();
           activeStream = { id: run.investigation_id, ...savedProgress, terminal, controller: new AbortController() };
@@ -856,7 +872,10 @@
         }
       });
 
-      if (desiredRunId) setMessage("Enter your access token to load the saved investigation.");
+      if (desiredRunId) {
+        access.open = true;
+        setMessage("Enter your access token to load the saved investigation.");
+      }
       function applyToken() {
         const hasToken = Boolean(accessToken.value.trim());
         access.dataset.filled = String(hasToken);
