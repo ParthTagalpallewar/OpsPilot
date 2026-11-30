@@ -46,7 +46,7 @@ def test_no_series_is_not_claimed_as_a_measured_zero(monkeypatch):
 @pytest.mark.parametrize(
     "service,intent,baseline,incident",
     [
-        ("payment", "request_error_rate", BASELINE, INCIDENT),
+        ("unknown-service", "request_error_rate", BASELINE, INCIDENT),
         ("checkout", "raw_promql", BASELINE, INCIDENT),
         ("checkout", "request_error_rate", INCIDENT, BASELINE),
         ("checkout", "request_error_rate", BASELINE, [INCIDENT[0], BASELINE[1]]),

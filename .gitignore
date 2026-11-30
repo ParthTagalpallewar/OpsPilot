@@ -23,3 +23,9 @@ build/
 
 # Captured live investigations
 /live-captures/
+
+# Operator bearer credentials
+/infra/docker/credentials.json
+
+/infra/docker/postgres-password.txt
+/infra/docker/credentials.json

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -17,6 +18,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from opspilot.config import JobSettings
+from opspilot.evidence.redaction import redact_excerpt
 from opspilot.time_window import ResolvedWindow
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
@@ -228,6 +230,14 @@ class InvestigationStore:
         )
         result = {key: row[key] for key in fields if key in row}
         result["investigation_id"] = str(result.pop("id"))
+        if isinstance(result.get("question"), str):
+            result["question"] = redact_excerpt(result["question"])
+        report = result.get("report")
+        if isinstance(report, dict) and isinstance(report.get("question"), str):
+            result["report"] = {
+                **report,
+                "question": redact_excerpt(report["question"]),
+            }
         for key, value in list(result.items()):
             if hasattr(value, "isoformat"):
                 result[key] = value.isoformat()
@@ -347,9 +357,25 @@ class InvestigationStore:
                 attempt,
             )
             run.update(
-                {"claim_token": token, "attempt": attempt, "worker_id": worker_id}
+                {
+                    "claim_token": token,
+                    "attempt": attempt,
+                    "worker_id": worker_id,
+                    "tool_calls": job["tool_calls"],
+                    "model_calls": job["model_calls"],
+                }
             )
             return run
+
+    def ready_queue_snapshot(self) -> tuple[int, float]:
+        with self._connect() as conn:
+            depth, oldest = conn.execute(
+                """SELECT count(*),
+                          COALESCE(EXTRACT(EPOCH FROM now()-min(available_at)), 0)
+                   FROM investigation_jobs
+                   WHERE status IN ('ready','retryable') AND available_at <= now()"""
+            ).fetchone()
+            return depth, float(oldest)
 
     def seconds_until_work(self, fallback_seconds: int = 60) -> float:
         """Bound idle waits by the next persisted retry or lease deadline."""
@@ -437,6 +463,89 @@ class InvestigationStore:
                 conn, run_id, "running", "stage", message, stage, valid[0]
             )
             return True
+
+    def reserve_call(
+        self, run_id: UUID | str, token: UUID, kind: str
+    ) -> tuple[float, int, int] | None:
+        """Commit a call slot before I/O, using the current claim and database clock."""
+        if kind not in {"tool", "model"}:
+            raise ValueError("Unknown call budget")
+        tool, model = int(kind == "tool"), int(kind == "model")
+        with self._connect() as conn:
+            row = conn.execute(
+                """UPDATE investigation_jobs
+                   SET tool_calls=tool_calls+%s, model_calls=model_calls+%s,
+                       planning_deadline=COALESCE(
+                           planning_deadline, statement_timestamp()+interval '180s')
+                   WHERE investigation_id=%s AND status='running' AND claim_token=%s
+                       AND lease_expires_at > statement_timestamp()
+                       AND cancel_requested_at IS NULL
+                       AND (planning_deadline IS NULL
+                            OR planning_deadline > statement_timestamp())
+                       AND tool_calls+%s <= 12 AND model_calls+%s <= 3
+                   RETURNING EXTRACT(EPOCH FROM
+                       planning_deadline-statement_timestamp()),
+                       tool_calls, model_calls""",
+                (tool, model, run_id, token, tool, model),
+            ).fetchone()
+            if row is not None:
+                return float(row[0]), row[1], row[2]
+            active = conn.execute(
+                """SELECT 1 FROM investigation_jobs
+                   WHERE investigation_id=%s AND status='running' AND claim_token=%s
+                      AND lease_expires_at > statement_timestamp()
+                      AND cancel_requested_at IS NULL""",
+                (run_id, token),
+            ).fetchone()
+            if not active:
+                raise LostClaim
+            return None
+
+    def record_model_usage(
+        self,
+        run_id: UUID,
+        token: UUID,
+        input_tokens: int,
+        output_tokens: int,
+        cost: Decimal | None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE investigation_jobs
+                   SET model_input_tokens=model_input_tokens+%s,
+                       model_output_tokens=model_output_tokens+%s,
+                       model_usage_responses=model_usage_responses+1,
+                       model_priced_responses=model_priced_responses+%s,
+                       model_cost_usd=model_cost_usd+%s
+                   WHERE investigation_id=%s AND claim_token=%s
+                     AND lease_expires_at > statement_timestamp()
+                     AND status IN ('running', 'cancel_requested')""",
+                (
+                    input_tokens,
+                    output_tokens,
+                    int(cost is not None),
+                    cost or 0,
+                    run_id,
+                    token,
+                ),
+            )
+
+    def model_usage(self, run_id: UUID) -> dict:
+        with self._connect() as conn:
+            calls, inputs, outputs, usage, priced, cost = conn.execute(
+                """SELECT model_calls, model_input_tokens, model_output_tokens,
+                          model_usage_responses, model_priced_responses, model_cost_usd
+                   FROM investigation_jobs WHERE investigation_id=%s""",
+                (run_id,),
+            ).fetchone()
+        return {
+            "input_tokens": inputs,
+            "output_tokens": outputs,
+            "reported_calls": usage,
+            "reserved_calls": calls,
+            "estimated_cost_usd": str(cost) if priced or not calls else None,
+            "cost_complete": priced == calls,
+        }
 
     def complete(
         self, run_id: UUID | str, token: UUID, report: dict, evidence: list[dict]
@@ -841,6 +950,16 @@ class InvestigationStore:
             conn.execute("SELECT pg_notify('opspilot_jobs', %s)", (str(new_id),))
             return self._public(row), True
 
+    def owns_run(self, run_id: str, principal: str) -> bool:
+        with self._connect() as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM investigation_runs WHERE id=%s AND requester=%s",
+                    (run_id, principal),
+                ).fetchone()
+                is not None
+            )
+
     def get(self, run_id: str) -> dict | None:
         with self._connect(row_factory=dict_row) as conn:
             row = conn.execute(
@@ -873,7 +992,6 @@ class InvestigationStore:
                 WHERE investigation_id=%s ORDER BY evidence_id""",
                 (run_id,),
             ).fetchall()
-            public["report"] = row["report"]
             public["evidence"] = [item["payload"] for item in evidence]
             children = conn.execute(
                 """SELECT id,revision,status FROM investigation_runs

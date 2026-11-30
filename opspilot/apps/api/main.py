@@ -14,12 +14,13 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from opspilot.apps.api.auth import ApiAccess
+from opspilot.config import database_dsn
 from opspilot.investigations import (
     IdempotencyConflict,
     InvestigationStore,
     RunNotFound,
 )
-from opspilot.telemetry import configure_tracing
+from opspilot.telemetry import configure_tracing, instrument
 from opspilot.time_window import ResolvedWindow, resolve_window
 
 
@@ -51,17 +52,33 @@ def create_app(
     app = FastAPI(title="OpsPilot", lifespan=lifespan)
     access = access or ApiAccess()
     submit_access = access.require("operator")
-    read = [Depends(access.require("operator", "reviewer"))]
+    read = access.require("operator", "reviewer")
+
+    def authorize_read(run_id: UUID, principal: str) -> None:
+        if access.enabled and not store.owns_run(str(run_id), principal):
+            raise HTTPException(404, "Investigation not found")
 
     @app.get("/health")
     def health():
         return {"status": "ok"}
+
+    @app.get("/ready")
+    def ready():
+        try:
+            with psycopg.connect(
+                dsn, connect_timeout=store.settings.database_connect_timeout_seconds
+            ) as conn:
+                conn.execute("SELECT 1 FROM schema_migrations LIMIT 1")
+        except psycopg.Error:
+            raise HTTPException(503, "Investigation store unavailable") from None
+        return {"status": "ready"}
 
     @app.get("/chat", include_in_schema=False)
     def chat():
         return FileResponse(Path(__file__).with_name("static") / "index.html")
 
     @app.post("/v1/chat", status_code=202)
+    @instrument("api.intake")
     def ask(
         payload: ChatPayload,
         http_response: Response,
@@ -110,8 +127,9 @@ def create_app(
         )
         return response
 
-    @app.get("/v1/investigations/{investigation_id}", dependencies=read)
-    def get_run(investigation_id: UUID):
+    @app.get("/v1/investigations/{investigation_id}")
+    def get_run(investigation_id: UUID, principal: Annotated[str, Depends(read)]):
+        authorize_read(investigation_id, principal)
         run = store.get(str(investigation_id))
         if not run:
             raise HTTPException(404, "Investigation not found")
@@ -119,20 +137,26 @@ def create_app(
 
     @app.get(
         "/v1/investigations/{investigation_id}/evidence/{evidence_id}",
-        dependencies=read,
     )
-    def get_evidence(investigation_id: UUID, evidence_id: str):
+    def get_evidence(
+        investigation_id: UUID,
+        evidence_id: str,
+        principal: Annotated[str, Depends(read)],
+    ):
+        authorize_read(investigation_id, principal)
         evidence = store.get_evidence(str(investigation_id), evidence_id)
         if not evidence:
             raise HTTPException(404, "Evidence not found")
         return evidence
 
-    @app.get("/v1/investigations/{investigation_id}/events", dependencies=read)
+    @app.get("/v1/investigations/{investigation_id}/events")
     def events(
         investigation_id: UUID,
+        principal: Annotated[str, Depends(read)],
         accept: Annotated[str | None, Header()] = None,
         last_event_id: Annotated[int, Header(ge=0)] = 0,
     ):
+        authorize_read(investigation_id, principal)
         run = store.get(str(investigation_id))
         if not run:
             raise HTTPException(404, "Investigation not found")
@@ -261,10 +285,8 @@ def create_app(
 
 def local_app():
     configure_tracing()
-    dsn = os.environ.get("OPSPILOT_DATABASE_DSN")
-    if not dsn:
-        raise RuntimeError("Set OPSPILOT_DATABASE_DSN to PostgreSQL")
+    dsn = database_dsn()
     credentials = os.environ.get("OPSPILOT_API_CREDENTIALS")
-    return create_app(
-        dsn, access=ApiAccess.from_file(Path(credentials) if credentials else None)
-    )
+    if not credentials:
+        raise RuntimeError("Set OPSPILOT_API_CREDENTIALS to a bearer credentials file")
+    return create_app(dsn, access=ApiAccess.from_file(Path(credentials)))

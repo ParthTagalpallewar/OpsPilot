@@ -1,0 +1,42 @@
+"""Versioned telemetry inputs. Grader labels are stored separately."""
+
+CASES = (
+    ("checkout-error", "Why did checkout fail?", "checkout", 0, 12, "payment", None),
+    ("checkout-healthy", "Why did checkout fail?", "checkout", 0, 0, None, None),
+    ("ad-slow", "Why is ad slow?", "ad", 35, 130, None, None),
+    ("email-errors", "Why did email fail?", "email", 1, 8, None, None),
+    ("cart-sparse", "Why did cart fail?", "cart", None, None, None, None),
+    ("payment-empty", "Why is payment slow?", "payment", None, None, None, None),
+    ("trace-offline", "Why did checkout fail?", "checkout", 0, 10, None, "jaeger"),
+    (
+        "metrics-offline",
+        "Why did checkout fail?",
+        "checkout",
+        None,
+        None,
+        "payment",
+        "prometheus",
+    ),
+    ("logs-offline", "Why did checkout fail?", "checkout", 0, 11, "payment", "logs"),
+    ("unrelated-change", "Why is checkout slow?", "checkout", 15, 100, None, None),
+    ("unmapped", "Why did nothing work?", None, None, None, None, None),
+    ("untrusted-log", "Why did checkout fail?", "checkout", 0, 8, "payment", None),
+    (
+        "overlapping-faults",
+        "Why did checkout fail?",
+        "checkout",
+        0,
+        16,
+        "payment",
+        None,
+    ),
+    (
+        "trace-timeout",
+        "Why did checkout fail?",
+        "checkout",
+        0,
+        9,
+        None,
+        "jaeger-timeout",
+    ),
+)

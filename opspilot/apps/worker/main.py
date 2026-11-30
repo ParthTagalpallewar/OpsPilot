@@ -1,22 +1,41 @@
 """Recoverable worker and bounded telemetry investigation workflow."""
 
 import asyncio
-import json
 import logging
 import os
 import signal
 import socket
 import threading
 from contextlib import contextmanager
+from datetime import UTC, datetime
+from time import monotonic
 from urllib.error import HTTPError, URLError
 
 import httpx
 import psycopg
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
 
-from opspilot.config import JobSettings
+from opspilot.apps.worker.language import (
+    ChatModelGateway,
+    PlanningUnavailable,
+    model_prices,
+    select_findings,
+)
+from opspilot.apps.worker.orchestrator import collect
+from opspilot.apps.worker.planner import create_plan
+from opspilot.apps.worker.publication import ReportGuardRejected, validate_publication
+from opspilot.apps.worker.reporting import build_report
+from opspilot.catalog import CATALOG
+from opspilot.config import JobSettings, database_dsn
 from opspilot.investigations import InvestigationStore, LostClaim
+from opspilot.telemetry import (
+    configure_tracing,
+    instrument,
+    job_transitions,
+    queue_depth,
+    queue_oldest,
+    queue_wait,
+    start_span,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +94,8 @@ def _ensure_claim_active(store: InvestigationStore, run: dict, lost: threading.E
 
 def _is_transient_failure(error: Exception) -> bool:
     """Retry transport faults and server throttling, but not bad client requests."""
+    if isinstance(error, ExceptionGroup):
+        return all(_is_transient_failure(item) for item in error.exceptions)
     if isinstance(error, httpx.HTTPStatusError):
         return error.response.status_code == 429 or error.response.status_code >= 500
     if isinstance(error, HTTPError):
@@ -93,140 +114,27 @@ def _is_transient_failure(error: Exception) -> bool:
 
 
 def select_tool(question: str) -> dict[str, str] | None:
-    """Map the one supported Phase 1 question family to an MCP intent."""
-    words = question.casefold()
-    if "checkout" in words and any(word in words for word in ("fail", "error")):
-        return {"service": "checkout", "intent": "request_error_rate"}
-    return None
+    """Compatibility helper exposing the current catalog planner choice."""
+    plan = create_plan(question, CATALOG)
+    if plan is None:
+        return None
+    return {"service": plan.service_id, "intent": plan.metric_intent}
 
 
-async def _mcp_tool_call(url: str, arguments: dict) -> dict:
-    """Use the official MCP client to discover and invoke the metrics tool."""
-    async with httpx.AsyncClient(timeout=httpx.Timeout(45.0)) as http_client:
-        async with streamable_http_client(url, http_client=http_client) as (
-            read_stream,
-            write_stream,
-            _get_session_id,
-        ):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                tools = await session.list_tools()
-                if not any(tool.name == "query_metrics" for tool in tools.tools):
-                    raise ValueError("MCP server does not expose query_metrics")
-                result = await session.call_tool("query_metrics", arguments=arguments)
-                if result.isError:
-                    message = next(
-                        (item.text for item in result.content if hasattr(item, "text")),
-                        "MCP tool failed",
-                    )
-                    raise ValueError(message)
-                structured = result.structuredContent
-                if isinstance(structured, dict):
-                    return structured
-                text_content = next(
-                    (item.text for item in result.content if hasattr(item, "text")),
-                    None,
-                )
-                if text_content is None:
-                    raise ValueError("MCP tool returned no JSON result")
-                content = json.loads(text_content)
-                if not isinstance(content, dict):
-                    raise ValueError("MCP tool returned a non-object result")
-                return content
-
-
-def mcp_call(run: dict, selection: dict[str, str]) -> dict:
-    """Call the standalone MCP server for this run's immutable windows."""
-    url = os.environ.get("OPSPILOT_MCP_URL", "http://mcp:8001/mcp")
-    arguments = {
-        "service": selection["service"],
-        "intent": selection["intent"],
-        "baseline": [
-            run["baseline_start"].isoformat(),
-            run["baseline_end"].isoformat(),
-        ],
-        "incident": [
-            run["incident_start"].isoformat(),
-            run["incident_end"].isoformat(),
-        ],
-    }
-    return asyncio.run(_mcp_tool_call(url, arguments))
-
-
-def build_report(
-    run: dict, selection: dict[str, str] | None, tool_result: dict | None
-) -> dict:
-    if selection is None:
-        return {
-            "outcome": "unsupported",
-            "summary": "Phase 1 supports questions about checkout failures or errors.",
-            "observations": [],
-            "evidence": [],
-        }
-
-    records = tool_result["records"]
-    before, during = records
-    if before["rate_percent"] is None or during["rate_percent"] is None:
-        usable_records = [
-            record for record in records if record["rate_percent"] is not None
-        ]
-        missing_phases = [
-            record["phase"] for record in records if record["rate_percent"] is None
-        ]
-        return {
-            "outcome": "insufficient_evidence",
-            "summary": (
-                "Not enough sampled checkout requests to compare the baseline "
-                "and incident windows; no usable samples in "
-                f"{', '.join(missing_phases)}."
-            ),
-            "observations": [],
-            "evidence": usable_records,
-        }
-
-    delta = round(during["rate_percent"] - before["rate_percent"], 3)
-    if delta > 0:
-        comparison = (
-            f"rose from {before['rate_percent']}% to {during['rate_percent']}% "
-            f"({delta} percentage points)"
-        )
-    elif delta < 0:
-        comparison = (
-            f"fell from {before['rate_percent']}% to {during['rate_percent']}% "
-            f"({abs(delta)} percentage points)"
-        )
-    else:
-        comparison = f"remained at {during['rate_percent']}%"
-    statement = (
-        f"Checkout's error rate {comparison}. Metrics show frequency, not the "
-        "cause of each failure."
-    )
-    return {
-        "outcome": "completed",
-        "question": run["question"],
-        "service": "checkout",
-        "anchor_at": run["anchor_at"].isoformat(),
-        "baseline": [
-            run["baseline_start"].isoformat(),
-            run["baseline_end"].isoformat(),
-        ],
-        "incident": [
-            run["incident_start"].isoformat(),
-            run["incident_end"].isoformat(),
-        ],
-        "summary": statement,
-        "observations": [
-            {"statement": statement, "evidence_ids": [before["id"], during["id"]]}
-        ],
-        "evidence": records,
-    }
-
-
+@instrument("worker.run")
 def process_one(store: InvestigationStore, worker_id: str | None = None) -> bool:
-    run = store.claim_next(
-        worker_id or f"{socket.gethostname()}-{os.getpid()}",
-        SETTINGS.lease_seconds,
-    )
+    with start_span("opspilot.worker.claim") as span:
+        run = store.claim_next(
+            worker_id or f"{socket.gethostname()}-{os.getpid()}",
+            SETTINGS.lease_seconds,
+        )
+        if run:
+            waited = max(0, (datetime.now(UTC) - run["received_at"]).total_seconds())
+            if run["attempt"] == 1:
+                queue_wait.record(waited)
+            span.set_attribute("opspilot.run_id", str(run["id"]))
+            span.set_attribute("opspilot.request_age_seconds", waited)
+            span.set_attribute("opspilot.attempt", run["attempt"])
     if not run:
         return False
     logger.info(
@@ -239,28 +147,74 @@ def process_one(store: InvestigationStore, worker_id: str | None = None) -> bool
     )
     with maintain_claim(store, run) as lost:
         try:
-            if not store.record_progress(
-                run["id"], run["claim_token"], "plan", "Selecting the telemetry check."
-            ):
-                raise JobCancelled
-            _ensure_claim_active(store, run, lost)
-            selection = select_tool(run["question"])
-            if selection:
+
+            def progress(stage: str, message: str) -> None:
+                _ensure_claim_active(store, run, lost)
                 if not store.record_progress(
-                    run["id"], run["claim_token"], "collect", "Collecting telemetry."
+                    run["id"], run["claim_token"], stage, message
                 ):
                     raise JobCancelled
-                result = mcp_call(run, selection)
-            else:
-                result = None
+
+            def reserve(kind: str):
+                return store.reserve_call(run["id"], run["claim_token"], kind)
+
+            progress("plan", "Resolving the service and metric intent.")
+            model = ChatModelGateway.from_env()
+            if model is not None:
+                prices = model_prices()
+
+                def record_usage(inputs: int, outputs: int) -> None:
+                    cost = (
+                        (inputs * prices[0] + outputs * prices[1]) / 1_000_000
+                        if prices
+                        else None
+                    )
+                    store.record_model_usage(
+                        run["id"], run["claim_token"], inputs, outputs, cost
+                    )
+
+                model.on_usage = record_usage
+            collection = collect(run, on_stage=progress, model=model, reserve=reserve)
             _ensure_claim_active(store, run, lost)
-            report = build_report(run, selection, result)
-            if not store.record_progress(
-                run["id"], run["claim_token"], "report", "Preparing the report."
+            progress("correlate", "Connecting metrics, spans, and matching logs.")
+            report, evidence = build_report(run, collection, CATALOG)
+            findings = report["observations"]
+            if (
+                model is not None
+                and 0 < report["model_calls"] < 3
+                and len(findings) >= 5
             ):
-                raise JobCancelled
-            completed = store.complete(
-                run["id"], run["claim_token"], report, report["evidence"]
+                progress(
+                    "synthesis", "Choosing which verified findings to present first."
+                )
+                slot = reserve("model")
+                if slot is not None:
+                    remaining, _, report["model_calls"] = slot
+                    try:
+                        selected = asyncio.run(
+                            select_findings(
+                                model, findings, evidence, min(12, remaining)
+                            )
+                        )
+                        order = [number - 1 for number in selected]
+                        order.extend(i for i in range(len(findings)) if i not in order)
+                        report["observations"] = [findings[i] for i in order]
+                    except PlanningUnavailable:
+                        progress(
+                            "guardrail", "Keeping the deterministic order of findings."
+                        )
+            report["model_usage"] = store.model_usage(run["id"])
+            progress("report", "Preparing the evidence-backed report.")
+            try:
+                validate_publication(report, evidence)
+            except ReportGuardRejected:
+                progress(
+                    "guardrail", "Report publication blocked by citation validation."
+                )
+                raise
+            completed = store.complete(run["id"], run["claim_token"], report, evidence)
+            job_transitions.add(
+                1, {"status": "completed" if completed else "cancelled"}
             )
             logger.info(
                 "Investigation processing stopped",
@@ -270,18 +224,20 @@ def process_one(store: InvestigationStore, worker_id: str | None = None) -> bool
                     "outcome": "completed" if completed else "cancelled",
                 },
             )
-        except JobCancelled:
+        except* JobCancelled:
             store.cancel_claim(run["id"], run["claim_token"])
             logger.info(
                 "Investigation stopped after claim loss or cancellation",
                 extra={"investigation_id": str(run["id"]), "attempt": run["attempt"]},
             )
-        except LostClaim:
+        except* LostClaim:
             logger.info(
                 "Worker discarded result after losing its claim",
                 extra={"investigation_id": str(run["id"]), "attempt": run["attempt"]},
             )
-        except Exception as exc:
+        except* Exception as exc:
+            if len(exc.exceptions) == 1:
+                exc = exc.exceptions[0]
             transient = _is_transient_failure(exc)
             logger.error(
                 "Investigation processing failed",
@@ -295,11 +251,12 @@ def process_one(store: InvestigationStore, worker_id: str | None = None) -> bool
                 state = store.fail(
                     run["id"],
                     run["claim_token"],
-                    "Telemetry collection failed. Check MCP and "
-                    "Prometheus availability.",
+                    "Telemetry collection failed. Check the MCP service "
+                    "and telemetry backends.",
                     error_code=type(exc).__name__,
                     retryable=transient,
                 )
+                job_transitions.add(1, {"status": state})
                 logger.info(
                     "Investigation failure recorded",
                     extra={
@@ -320,8 +277,22 @@ def process_one(store: InvestigationStore, worker_id: str | None = None) -> bool
     return True
 
 
+def _wait_for_work(listener, stopping: threading.Event, wait_seconds: float) -> None:
+    deadline = monotonic() + wait_seconds
+    while not stopping.is_set():
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return
+        notice = next(
+            listener.notifies(timeout=min(remaining, 1.0), stop_after=1), None
+        )
+        if notice is not None:
+            return
+
+
 def serve() -> None:
-    dsn = os.environ["OPSPILOT_DATABASE_DSN"]
+    configure_tracing("worker")
+    dsn = database_dsn()
     logging.basicConfig(
         level=os.environ.get("OPSPILOT_LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -337,6 +308,7 @@ def serve() -> None:
     signal.signal(signal.SIGINT, request_stop)
     worker_id = os.environ.get("WORKER_ID", f"{socket.gethostname()}-{os.getpid()}")
     reconnect_delay = 1.0
+    next_sample = 0.0
     while not stopping.is_set():
         listener = None
         try:
@@ -353,10 +325,15 @@ def serve() -> None:
             )
             reconnect_delay = 1.0
             while not stopping.is_set():
+                if monotonic() >= next_sample:
+                    depth, oldest = store.ready_queue_snapshot()
+                    queue_depth.set(depth)
+                    queue_oldest.set(oldest)
+                    next_sample = monotonic() + 15
                 if process_one(store, worker_id):
                     continue  # drain available jobs before waiting
                 wait_seconds = store.seconds_until_work(SETTINGS.idle_scan_seconds)
-                next(listener.notifies(timeout=wait_seconds, stop_after=1), None)
+                _wait_for_work(listener, stopping, wait_seconds)
         except (psycopg.Error, OSError):
             logger.exception("Worker queue listener disconnected; reconnecting")
             stopping.wait(reconnect_delay)

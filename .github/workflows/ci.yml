@@ -22,7 +22,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --locked
+        run: uv sync --locked --extra postgres
 
       - name: Ruff lint
         run: uv run ruff check .
@@ -32,3 +32,6 @@ jobs:
 
       - name: Run tests
         run: uv run pytest
+
+      - name: Fixed-window shadow evaluation
+        run: uv run --extra postgres python -m evaluations.runner --shadow --candidate ci

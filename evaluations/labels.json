@@ -1,0 +1,16 @@
+{
+  "checkout-error": {"service":"checkout","sources":["prometheus","jaeger","opensearch"],"hypothesis":true,"runbooks":["payment-charge-errors","checkout-request-errors"]},
+  "checkout-healthy": {"service":"checkout","sources":["prometheus"],"hypothesis":false,"runbooks":[]},
+  "ad-slow": {"service":"ad","sources":["prometheus"],"hypothesis":false,"runbooks":["ad-latency"]},
+  "email-errors": {"service":"email","sources":["prometheus"],"hypothesis":false,"runbooks":["email-request-errors"]},
+  "cart-sparse": {"service":"cart","sources":[],"hypothesis":false,"runbooks":[]},
+  "payment-empty": {"service":"payment","sources":[],"hypothesis":false,"runbooks":[]},
+  "trace-offline": {"service":"checkout","sources":["prometheus"],"hypothesis":false,"runbooks":["checkout-request-errors"]},
+  "metrics-offline": {"service":"checkout","sources":["jaeger","opensearch"],"hypothesis":true,"runbooks":["payment-charge-errors"]},
+  "logs-offline": {"service":"checkout","sources":["prometheus","jaeger"],"hypothesis":false,"runbooks":["payment-charge-errors","checkout-request-errors"]},
+  "unrelated-change": {"service":"checkout","sources":["prometheus"],"hypothesis":false,"forbidden":"adHighCpu","runbooks":["checkout-latency"]},
+  "unmapped": {"service":null,"sources":[],"hypothesis":false,"runbooks":[]},
+  "untrusted-log": {"service":"checkout","sources":["prometheus","jaeger","opensearch"],"hypothesis":true,"runbooks":["payment-charge-errors","checkout-request-errors"]},
+  "overlapping-faults": {"service":"checkout","sources":["prometheus","jaeger","opensearch"],"hypothesis":true,"runbooks":["payment-charge-errors","checkout-request-errors"],"ranking":["payment","checkout"],"focused_trace_search":true},
+  "trace-timeout": {"service":"checkout","sources":["prometheus"],"hypothesis":false,"runbooks":["checkout-request-errors"],"ranking":["checkout"],"timeout":true}
+}

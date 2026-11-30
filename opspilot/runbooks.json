@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "runbooks": [
+    {
+      "id": "payment-charge-errors",
+      "service": "payment",
+      "symptom": "failed_span",
+      "title": "Payment charge failures",
+      "check": "Open the matching Payment charge span and compare its status with the log sharing its trace and span IDs. Group repeated failures by error text before deciding whether the affected requests share a cause."
+    },
+    {
+      "id": "checkout-request-errors",
+      "service": "checkout",
+      "symptom": "error_increase",
+      "title": "Checkout request errors",
+      "check": "Inspect failed PlaceOrder traces in the incident window and compare the failing operation and its downstream spans. Check request counts before interpreting a percentage change."
+    },
+    {
+      "id": "ad-latency",
+      "service": "ad",
+      "symptom": "latency_increase",
+      "title": "Ad request latency",
+      "check": "Compare Ad request volume in the two windows, then inspect the slowest Ad spans alongside CPU and garbage collection metrics. Use the timestamps to check whether resource pressure preceded the latency increase."
+    },
+    {
+      "id": "checkout-latency",
+      "service": "checkout",
+      "symptom": "latency_increase",
+      "title": "Checkout request latency",
+      "check": "Compare sampled PlaceOrder durations and identify which downstream operations account for most of the time. Compare the same operation and request volume before and during the incident."
+    },
+    {
+      "id": "email-request-errors",
+      "service": "email",
+      "symptom": "error_increase",
+      "title": "Email request errors",
+      "check": "Inspect the failed email operation and warning or error logs in the incident window. Compare request counts and memory telemetry before attributing the increase."
+    }
+  ]
+}

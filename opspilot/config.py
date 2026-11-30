@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import quote
 
 
 @dataclass(frozen=True)
@@ -54,3 +56,19 @@ class JobSettings:
         if self.retry_max_seconds < self.retry_base_seconds:
             raise ValueError("JOB_RETRY_MAX_SECONDS must be >= JOB_RETRY_BASE_SECONDS")
         return self
+
+
+def database_dsn() -> str:
+    """Connect from an explicit DSN or the Compose database password secret."""
+    dsn = os.getenv("OPSPILOT_DATABASE_DSN")
+    if dsn:
+        return dsn
+    path = os.getenv("OPSPILOT_DB_PASSWORD_FILE")
+    if not path:
+        raise RuntimeError("Configure the PostgreSQL DSN or database password file")
+    password = Path(path).read_text(encoding="utf-8").rstrip("\r\n")
+    if not password:
+        raise RuntimeError("The PostgreSQL password file is empty")
+    username = quote(os.getenv("OPSPILOT_DB_USER", "opspilot"), safe="")
+    name = quote(os.getenv("OPSPILOT_DB_NAME", "opspilot"), safe="")
+    return f"postgresql://{username}:{quote(password, safe='')}@postgres:5432/{name}"

@@ -2,11 +2,23 @@
 
 import base64
 import os
+from contextlib import contextmanager
+from functools import wraps
+from inspect import iscoroutinefunction
+from time import monotonic
 from urllib.parse import urlsplit
 
-from opentelemetry import trace
+from opentelemetry import metrics, trace
 
 tracer = trace.get_tracer("opspilot")
+
+meter = metrics.get_meter("opspilot")
+stage_duration = meter.create_histogram("opspilot.stage.duration", unit="s")
+queue_wait = meter.create_histogram("opspilot.queue.wait", unit="s")
+queue_depth = meter.create_gauge("opspilot.queue.depth", unit="{job}")
+queue_oldest = meter.create_gauge("opspilot.queue.oldest", unit="s")
+job_transitions = meter.create_counter("opspilot.job.transitions", unit="{job}")
+model_tokens = meter.create_counter("opspilot.model.tokens", unit="{token}")
 
 
 def start_span(name: str, **options):
@@ -14,6 +26,41 @@ def start_span(name: str, **options):
     return tracer.start_as_current_span(
         name, record_exception=False, set_status_on_exception=False, **options
     )
+
+
+def instrument(stage: str):
+    """Record timing without capturing arguments, results, or exception messages."""
+
+    def decorate(function):
+        if iscoroutinefunction(function):
+
+            @wraps(function)
+            async def wrapped(*args, **kwargs):
+                with stage_span(stage):
+                    return await function(*args, **kwargs)
+        else:
+
+            @wraps(function)
+            def wrapped(*args, **kwargs):
+                with stage_span(stage):
+                    return function(*args, **kwargs)
+
+        return wrapped
+
+    return decorate
+
+
+@contextmanager
+def stage_span(stage: str):
+    before = monotonic()
+    with start_span(f"opspilot.{stage}") as span:
+        try:
+            yield span
+        except Exception:
+            span.set_status(trace.StatusCode.ERROR)
+            raise
+        finally:
+            stage_duration.record(monotonic() - before, {"stage": stage})
 
 
 def langfuse_export_config() -> tuple[str, dict[str, str]]:
@@ -44,7 +91,7 @@ manages output or logs and duration it takes for span and incident.
 """
 
 
-def configure_tracing() -> None:
+def configure_tracing(role: str = "api") -> None:
     mode = os.environ.get("OPSPILOT_TRACING", "").strip().lower()
     if not mode:
         return
@@ -55,7 +102,8 @@ def configure_tracing() -> None:
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
 
-    provider = TracerProvider(resource=Resource.create({"service.name": "opspilot"}))
+    resource = Resource.create({"service.name": f"opspilot-{role}"})
+    provider = TracerProvider(resource=resource)
     if mode in {"otlp", "langfuse"}:
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
             OTLPSpanExporter,
@@ -72,3 +120,14 @@ def configure_tracing() -> None:
         exporter = ConsoleSpanExporter(out=sys.stderr)
     provider.add_span_processor(BatchSpanProcessor(exporter))
     trace.set_tracer_provider(provider)
+    if mode == "otlp":
+        from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
+            OTLPMetricExporter,
+        )
+        from opentelemetry.sdk.metrics import MeterProvider
+        from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+
+        reader = PeriodicExportingMetricReader(OTLPMetricExporter())
+        metrics.set_meter_provider(
+            MeterProvider(resource=resource, metric_readers=[reader])
+        )

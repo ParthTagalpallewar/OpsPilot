@@ -1,0 +1,200 @@
+{
+  "version": 1,
+  "services": [
+    {
+      "id": "checkout",
+      "display_name": "Checkout",
+      "aliases": ["checkout", "checkout service", "checkoutservice"],
+      "prometheus_service_name": "checkout",
+      "jaeger_service_name": "checkout",
+      "loki_service_label": "service_name",
+      "loki_service_value": "checkout",
+      "dependencies": ["payment", "cart", "shipping"],
+      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
+      "signals": ["metrics", "traces", "logs"]
+    },
+    {
+      "id": "payment",
+      "display_name": "Payment",
+      "aliases": ["payment", "payment service", "paymentservice", "charge service"],
+      "prometheus_service_name": "payment",
+      "jaeger_service_name": "payment",
+      "loki_service_label": "service_name",
+      "loki_service_value": "payment",
+      "dependencies": [],
+      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
+      "signals": ["metrics", "traces", "logs"]
+    },
+    {
+      "id": "cart",
+      "display_name": "Cart",
+      "aliases": ["cart", "cart service", "cartservice"],
+      "prometheus_service_name": "cart",
+      "jaeger_service_name": "cart",
+      "loki_service_label": "service_name",
+      "loki_service_value": "cart",
+      "dependencies": ["product-catalog", "currency"],
+      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
+      "signals": ["metrics", "traces", "logs"]
+    },
+    {
+      "id": "ad",
+      "display_name": "Ad",
+      "aliases": ["ad", "ad service", "adservice", "advertisement service"],
+      "prometheus_service_name": "ad",
+      "jaeger_service_name": "ad",
+      "loki_service_label": "service_name",
+      "loki_service_value": "ad",
+      "dependencies": [],
+      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
+      "signals": ["metrics", "traces", "logs"]
+    },
+    {
+      "id": "email",
+      "display_name": "Email",
+      "aliases": ["email", "email service", "emailservice"],
+      "prometheus_service_name": "email",
+      "jaeger_service_name": "email",
+      "loki_service_label": "service_name",
+      "loki_service_value": "email",
+      "dependencies": [],
+      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
+      "signals": ["metrics", "traces", "logs"]
+    },
+    {
+      "id": "shipping",
+      "display_name": "Shipping",
+      "aliases": ["shipping", "shipping service", "shippingservice"],
+      "prometheus_service_name": "shipping",
+      "jaeger_service_name": "shipping",
+      "loki_service_label": "service_name",
+      "loki_service_value": "shipping",
+      "dependencies": [],
+      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
+      "signals": ["metrics", "traces", "logs"]
+    },
+    {
+      "id": "product-catalog",
+      "display_name": "Product Catalog",
+      "aliases": ["product catalog", "product-catalog", "productcatalog", "catalog service"],
+      "prometheus_service_name": "product-catalog",
+      "jaeger_service_name": "product-catalog",
+      "loki_service_label": "service_name",
+      "loki_service_value": "product-catalog",
+      "dependencies": [],
+      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
+      "signals": ["metrics", "traces", "logs"]
+    },
+    {
+      "id": "currency",
+      "display_name": "Currency",
+      "aliases": ["currency", "currency service", "currencyservice"],
+      "prometheus_service_name": "currency",
+      "jaeger_service_name": "currency",
+      "loki_service_label": "service_name",
+      "loki_service_value": "currency",
+      "dependencies": [],
+      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
+      "signals": ["metrics", "traces", "logs"]
+    },
+    {
+      "id": "agent",
+      "display_name": "Agent",
+      "aliases": [
+        "agent service",
+        "agent"
+      ],
+      "prometheus_service_name": "agent",
+      "jaeger_service_name": "agent",
+      "loki_service_label": "service_name",
+      "loki_service_value": "agent",
+      "dependencies": [],
+      "metric_intents": [
+        "request_error_rate",
+        "request_rate",
+        "latency_p95"
+      ],
+      "signals": [
+        "metrics",
+        "traces",
+        "logs"
+      ]
+    },
+    {
+      "id": "frontend",
+      "display_name": "Frontend",
+      "aliases": [
+        "frontend",
+        "front end"
+      ],
+      "prometheus_service_name": "frontend",
+      "jaeger_service_name": "frontend",
+      "loki_service_label": "service_name",
+      "loki_service_value": "frontend",
+      "dependencies": [
+        "checkout",
+        "cart",
+        "ad",
+        "recommendation"
+      ],
+      "metric_intents": [
+        "request_error_rate",
+        "request_rate",
+        "latency_p95"
+      ],
+      "signals": [
+        "metrics",
+        "traces",
+        "logs"
+      ]
+    },
+    {
+      "id": "fraud-detection",
+      "display_name": "Fraud Detection",
+      "aliases": [
+        "fraud detection",
+        "fraud-detection"
+      ],
+      "prometheus_service_name": "fraud-detection",
+      "jaeger_service_name": "fraud-detection",
+      "loki_service_label": "service_name",
+      "loki_service_value": "fraud-detection",
+      "dependencies": [],
+      "metric_intents": [
+        "request_error_rate",
+        "request_rate",
+        "latency_p95"
+      ],
+      "signals": [
+        "metrics",
+        "traces",
+        "logs"
+      ]
+    },
+    {
+      "id": "recommendation",
+      "display_name": "Recommendation",
+      "aliases": [
+        "recommendation service",
+        "recommendation"
+      ],
+      "prometheus_service_name": "recommendation",
+      "jaeger_service_name": "recommendation",
+      "loki_service_label": "service_name",
+      "loki_service_value": "recommendation",
+      "dependencies": [
+        "product-catalog"
+      ],
+      "metric_intents": [
+        "request_error_rate",
+        "request_rate",
+        "latency_p95"
+      ],
+      "signals": [
+        "metrics",
+        "traces",
+        "logs"
+      ]
+    }
+  ]
+}

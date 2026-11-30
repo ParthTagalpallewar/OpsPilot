@@ -9,3 +9,6 @@ dist
 
 live-captures
 parth-documentation
+
+infra/docker/postgres-password.txt
+infra/docker/credentials.json

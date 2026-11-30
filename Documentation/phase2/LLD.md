@@ -1,6 +1,6 @@
 # Phase 2 LLD: Recoverable Investigations
 
-**Status:** Implementation in progress on `phase_2`; this document is the design contract.  
+**Status:** Implemented on phase_2 and manually verified against disposable PostgreSQL; this document records the design contract.
 **Depends on:** Phase 1 implementation and schema (`001_phase1.sql`).  
 **Purpose:** Make queued investigations recoverable after worker crashes, safe with multiple workers, visible while running, and editable through a new time-window run.
 

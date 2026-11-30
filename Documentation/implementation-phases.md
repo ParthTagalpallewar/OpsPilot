@@ -31,7 +31,7 @@ The implementation order is deliberate: build and independently verify the first
 
 ## Phase 2 — Make investigation state recoverable
 
-**Status: implementation in progress on `phase_2`.**
+**Status: implemented on phase_2; recovery, retries, leases, cancellation, durable events, and linked revisions were manually verified against disposable PostgreSQL.**
 
 **Depends on Phase 1. Outcome.** Multiple workers can process different investigations while users follow progress and revise the time window.
 
@@ -44,6 +44,8 @@ The implementation order is deliberate: build and independently verify the first
 
 ## Phase 3 — Investigate across services and signals
 
+**Status: implemented and verified against the local OpenTelemetry Demo on phase_3.** See [the Phase 3 LLD](phase3/LLD.md) for tool contracts, safety limits, evidence shapes, and acceptance criteria.
+
 **Depends on Phase 2. Outcome.** The same workflow can investigate latency or errors across several services without asking the user for a service list or trace ID.
 
 - Describe service names, aliases, dependencies, available signals, and allowed operations in a catalog. Resolve likely services from the question, then check dependencies when the first observations warrant it.
@@ -54,6 +56,8 @@ The implementation order is deliberate: build and independently verify the first
 **Exit demonstration.** Investigate checkout with no trace ID and follow evidence into payment. Ask about a different catalog service through the same tools. Disable one source and confirm useful findings remain visible with a short limitation where the gap affects the conclusion.
 
 ## Phase 4 — Capture flag changes in the OpenTelemetry Demo
+
+**Status: implemented and verified using the local Demo Collector and OpenSearch.** See the [Phase 4 LLD](phase4/LLD.md) for the event contract and verification results.
 
 **Producer work can begin alongside Phase 3. Integration requires its log tool. Outcome.** An engineer can see whether an accepted flag change preceded a symptom.
 
@@ -67,6 +71,8 @@ The implementation order is deliberate: build and independently verify the first
 
 ## Phase 5 — Add bounded language planning and finish the chat report
 
+**Status: implemented.** The [Phase 5 LLD](phase5/LLD.md) records the live telemetry and HTTP model fixture checks.
+
 **Depends on Phases 3 and 4. Outcome.** The engineer can ask free-form questions and receive an evidence-backed answer without choosing tools.
 
 - Run deterministic triage first. Give the planner the catalog, allowed intents, time window, and compact redacted findings when interpretation or further investigation is needed.
@@ -78,6 +84,8 @@ The implementation order is deliberate: build and independently verify the first
 
 ## Phase 6 — Measure quality and operational behavior
 
+**Status: implemented and verified on two local release images.** The [Phase 6 LLD](phase6/LLD.md) records the baseline, limits, and provider comparison procedure.
+
 **Start collecting labeled cases in Phase 1. Run the full suite after Phase 5. Outcome.** Changes to tools, prompts or report logic can be judged against a repeatable baseline.
 
 - Build 10–20 labeled cases covering faults, healthy windows, unrelated changes, overlapping symptoms, unavailable sources, and insufficient evidence. Keep expected answers independent of the planner. Serve deterministic telemetry fixtures through the same tool contracts.
@@ -88,6 +96,8 @@ The implementation order is deliberate: build and independently verify the first
 **Exit demonstration.** Run the same labeled cases on two candidate versions and explain any regression. Follow one slow investigation through its operational trace and identify whether time was spent waiting for a worker, querying telemetry, or synthesizing the report.
 
 ## Phase 7 — Release the complete application
+
+**Status: implemented and verified in a local release rehearsal.** See the [Phase 7 deployment and recovery guide](phase7/LLD.md) and [release record](phase7/release-rehearsal.md).
 
 **Depends on all preceding exit gates. Outcome.** A fresh deployment can run the full user journey and operators can recover it after failure.
 
@@ -244,6 +254,19 @@ For “Why did checkout fail?”, use a deterministic follow-up rule: if metrics
 
 **Complete application.** An operator can submit, follow, revise and verify an investigation, and a second engineer can deploy, diagnose and recover the system using the documented versions and procedures.
 
+## Phase 8 — Add cited runbooks and shadow evaluation
+
+**Status: implemented and verified locally.** The worker attaches reviewed diagnostic checks to matching telemetry, validates the separation between guidance and observations, and supports paired offline evaluation on fixed fixtures. See the [Phase 8 LLD](phase8/LLD.md).
+
+## Follow-up audit closure
+
+- Phase 2. The chat keeps the progress cursor and the last 100 rendered events in tab session storage. A refresh resumes after the saved event for that investigation.
+- Phase 3. When the metric comparison shows an error or latency regression, the worker asks for the first sampled threshold crossing using an allow-listed range query. It searches up to five minutes before and after that sample, clipped to the incident window. A missing onset or an empty focused search falls back to the full incident window. Source timeouts and unavailable sources have distinct outcomes.
+- Phase 4. The audit-enabled Configurator is running in the local OpenTelemetry Demo. Other deployments use their normal rollout procedure.
+- Phase 5. Newly saved reports redact the question copy. API reads also redact older report copies and returned question fields. The original intake record remains in PostgreSQL as required by Phase 1. Existing stored report rows are not rewritten.
+- Phase 6. Fixture version 2 has 14 cases, including a simultaneous unrelated fault and a source timeout. The grader checks ordered affected services. Migration `004_model_usage.sql` stores token counts and estimated cost across worker attempts. Set `OPSPILOT_MODEL_INPUT_USD_PER_MILLION` and `OPSPILOT_MODEL_OUTPUT_USD_PER_MILLION` together. Estimates cover provider-reported usage with configured prices. Missing usage or pricing can make the estimate incomplete.
+- Phase 7. The updated image passed a two-worker Compose rehearsal with live Demo metrics. See the [release rehearsal record](phase7/release-rehearsal.md). Registry publication, target staging validation, and the production rollout require the deployment destinations.
+
 ## Optional additions and when to earn their cost
 
 | Addition | Introduce when | Experiment before adopting |
@@ -251,9 +274,9 @@ For “Why did checkout fail?”, use a deterministic follow-up rule: if metrics
 | Model-assisted eval grader | Human reviewers spend significant time judging whether evidence supports prose | Blindly compare grader judgments with two reviewers on labeled reports. Measure disagreements and retain deterministic citation checks. |
 | Guardrail framework or redaction service | Built-in validators miss recurring sensitive-data or policy cases | Run the same labeled examples through both approaches. Compare leakage, false rejections and latency. |
 | Prompt and trace experiment UI | Comparing planner versions across many runs becomes difficult | Use redacted traces to compare two versions by tool choices, cost and outcome. Verify retention and access controls. |
-| Runbook retrieval with citations | Telemetry establishes impact but evaluation repeatedly shows missing service-specific diagnostic knowledge | Add a small curated runbook set and compare held-out answers with retrieval enabled and disabled. |
+| Wider runbook coverage | Telemetry establishes impact but evaluation repeatedly shows missing service-specific diagnostic knowledge | Add a small curated runbook set and compare held-out answers with retrieval enabled and disabled. |
 | Human review for low-confidence reports | Users need a reviewed conclusion for consequential decisions | Add review status and reviewer feedback. Measure corrections and time to review without blocking ordinary investigations. |
-| Shadow evaluation | A new model or planner passes fixtures but real question coverage is uncertain | Run a bounded sample alongside the released planner, isolate its outputs and compare cost, safety and evidence quality before rollout. |
+| Shadow evaluation on sampled traffic | A new model or planner passes fixtures but real question coverage is uncertain | Run a bounded sample alongside the released planner, isolate its outputs and compare cost, safety and evidence quality before rollout. |
 
 ## LLD handoff for every phase
 

@@ -1,16 +1,31 @@
 """Standalone MCP server for the Phase 1 Prometheus metrics tool."""
 
-import json
-import math
 import os
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlencode, urlsplit
-from urllib.request import urlopen
+from urllib.parse import urlsplit
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 from starlette.routing import Route
+
+from opspilot.apps.mcp.backends import (
+    BackendUnavailable,
+    _instant_query,
+    backend_status,
+)
+from opspilot.apps.mcp.backends import (
+    query_metrics as query_catalog_metrics,
+)
+from opspilot.apps.mcp.backends import (
+    search_logs as search_catalog_logs,
+)
+from opspilot.apps.mcp.backends import (
+    search_traces as search_catalog_traces,
+)
+from opspilot.apps.mcp.flag_changes import find_changes
+from opspilot.apps.mcp.onset import query_onset
+from opspilot.catalog import CATALOG
 
 TEMPLATE_VERSION = "checkout-span-errors-v1"
 CHECKOUT_SPAN = "oteldemo.CheckoutService/PlaceOrder"
@@ -18,23 +33,7 @@ CHECKOUT_SPAN = "oteldemo.CheckoutService/PlaceOrder"
 
 def _query(prometheus_url: str, promql: str) -> float | None:
     """Issue one bounded instant query against the configured Prometheus API."""
-    params = urlencode({"query": promql})
-    with urlopen(
-        f"{prometheus_url.rstrip('/')}/api/v1/query?{params}", timeout=12
-    ) as response:
-        body = response.read(1_000_001)
-    if len(body) > 1_000_000:
-        raise ValueError("Prometheus response exceeded the response limit")
-    payload = json.loads(body)
-    if payload.get("status") != "success":
-        raise ValueError("Prometheus query failed")
-    result = payload["data"]["result"]
-    if not result:
-        return None
-    value = float(result[0]["value"][1])
-    if not math.isfinite(value):
-        raise ValueError("Prometheus returned a non-finite sample")
-    return value
+    return _instant_query(prometheus_url.rstrip("/"), promql)
 
 
 def _prometheus_duration(value: timedelta) -> str:
@@ -44,23 +43,16 @@ def _prometheus_duration(value: timedelta) -> str:
 def query_metrics(
     service: str, intent: str, baseline: list[str], incident: list[str]
 ) -> dict:
-    """Measure checkout request error rate for two non-overlapping UTC windows."""
-    if service != "checkout" or intent != "request_error_rate":
-        raise ValueError("Phase 1 supports checkout request_error_rate only")
+    """Query a catalog-approved metric intent over two bounded windows."""
+    service_definition = CATALOG.get(service)
+    if service_definition is None or intent not in service_definition.metric_intents:
+        raise ValueError("Service or metric intent is not in the service catalog")
 
-    prometheus_url = os.environ.get("OPSPILOT_PROMETHEUS_URL", "").strip()
-    if not prometheus_url:
-        raise ValueError("OPSPILOT_PROMETHEUS_URL is not configured")
-    parsed_url = urlsplit(prometheus_url)
-    if (
-        parsed_url.scheme not in {"http", "https"}
-        or not parsed_url.hostname
-        or parsed_url.username
-        or parsed_url.password
-        or parsed_url.query
-        or parsed_url.fragment
-    ):
-        raise ValueError("OPSPILOT_PROMETHEUS_URL must be a plain HTTP(S) base URL")
+    # Keep the Phase 1 checkout template byte-for-byte compatible with its
+    # established Prometheus mapping while other catalog services use the
+    # generic span-metrics adapter.
+    if service != "checkout" or intent != "request_error_rate":
+        return query_catalog_metrics(service_definition, intent, baseline, incident)
 
     if any(
         not isinstance(bounds, list)
@@ -87,13 +79,44 @@ def query_metrics(
     if not baseline_start < baseline_end <= incident_start < incident_end:
         raise ValueError("Windows must be ordered and must not overlap")
 
+    if any(
+        (end - start).total_seconds() < 1 or (end - start).total_seconds() > 3600
+        for start, end in parsed_windows.values()
+    ):
+        raise ValueError("Window duration must be 1 second to 1 hour")
+
+    prometheus_url = os.environ.get("OPSPILOT_PROMETHEUS_URL", "").strip()
+    if not prometheus_url:
+        return {
+            "status": "unavailable",
+            "service": service,
+            "intent": intent,
+            "source": "prometheus",
+            "reason": "source_not_configured",
+            "records": [],
+        }
+    parsed_url = urlsplit(prometheus_url)
+    if (
+        parsed_url.scheme not in {"http", "https"}
+        or not parsed_url.hostname
+        or parsed_url.username
+        or parsed_url.password
+        or parsed_url.query
+        or parsed_url.fragment
+    ):
+        return {
+            "status": "unavailable",
+            "service": service,
+            "intent": intent,
+            "source": "prometheus",
+            "reason": "source_configuration_invalid",
+            "records": [],
+        }
+
     records = []
     for phase, bounds in (("baseline", baseline), ("incident", incident)):
         start, end = parsed_windows[phase]
         elapsed = end - start
-        if elapsed.total_seconds() < 1 or elapsed.total_seconds() > 3600:
-            raise ValueError("Window duration must be 1 second to 1 hour")
-
         selector = (
             '{service_name="checkout",'
             f'span_name="{CHECKOUT_SPAN}",'
@@ -105,7 +128,17 @@ def query_metrics(
             "sum(increase(traces_span_metrics_calls_total"
             f"{selector}[{duration}] @ {end_epoch}))"
         )
-        requests = _query(prometheus_url, request_query)
+        try:
+            requests = _query(prometheus_url, request_query)
+        except BackendUnavailable as exc:
+            return {
+                "status": backend_status(exc),
+                "service": service,
+                "intent": intent,
+                "source": "prometheus",
+                "reason": str(exc),
+                "records": [],
+            }
 
         if requests is None:
             measurements = {
@@ -127,7 +160,17 @@ def query_metrics(
                 "sum(increase(traces_span_metrics_calls_total"
                 f"{error_selector}[{duration}] @ {end_epoch}))"
             )
-            errors = _query(prometheus_url, error_query)
+            try:
+                errors = _query(prometheus_url, error_query)
+            except BackendUnavailable as exc:
+                return {
+                    "status": backend_status(exc),
+                    "service": service,
+                    "intent": intent,
+                    "source": "prometheus",
+                    "reason": str(exc),
+                    "records": [],
+                }
             absent_error_series_means_zero = errors is None
             errors = 0.0 if absent_error_series_means_zero else errors
             if errors < 0 or errors > requests:
@@ -158,10 +201,59 @@ def query_metrics(
                 "collected_at": datetime.now(UTC).isoformat(),
                 "template_version": TEMPLATE_VERSION,
                 "promql_window": duration,
+                "value": measurements["rate_percent"],
+                "status": "ok" if measurements["rate_percent"] is not None else "empty",
             }
         )
 
-    return {"service": "checkout", "intent": intent, "records": records}
+    has_data = any(record["status"] == "ok" for record in records)
+    return {
+        "status": "ok" if has_data else "empty",
+        "service": "checkout",
+        "intent": intent,
+        "records": records,
+    }
+
+
+def list_services() -> dict:
+    """Expose safe catalog information without backend URLs or credentials."""
+    return {"status": "ok", "services": CATALOG.public_services()}
+
+
+def search_traces(
+    service: str, start: str, end: str, limit: int = 20, errors_only: bool = False
+) -> dict:
+    """Search traces for one catalog service and bounded UTC interval."""
+    definition = CATALOG.get(service)
+    if definition is None or "traces" not in definition.signals:
+        raise ValueError("Trace search is not enabled for this catalog service")
+    return search_catalog_traces(definition, start, end, limit, errors_only)
+
+
+def search_logs(
+    service: str,
+    start: str,
+    end: str,
+    severity: str = "all",
+    trace_id: str | None = None,
+    limit: int = 20,
+) -> dict:
+    """Search redacted logs by service, severity, time, and optional trace ID."""
+    definition = CATALOG.get(service)
+    if definition is None or "logs" not in definition.signals:
+        raise ValueError("Log search is not enabled for this catalog service")
+    return search_catalog_logs(definition, start, end, severity, trace_id, limit)
+
+
+def search_changes(
+    services: list[str], environment: str, start: str, end: str, limit: int = 20
+) -> dict:
+    """Find read-only flag change events for catalog services and a time range."""
+    if not 1 <= len(services) <= 16 or any(
+        CATALOG.get(service) is None for service in services
+    ):
+        raise ValueError("Specify 1 to 16 catalog services")
+    return find_changes(services, environment, start, end, limit)
 
 
 mcp_server = FastMCP(
@@ -186,10 +278,33 @@ mcp_server = FastMCP(
 mcp_server.tool(
     name="query_metrics",
     description=(
-        "Compare checkout request error rates over baseline and incident windows. "
-        "Returns measurements with time, source, and query-template provenance."
+        "Query an allow-listed service metric over baseline and incident windows. "
+        "Returns measurements with time, source, and template provenance."
     ),
 )(query_metrics)
+mcp_server.tool(
+    name="list_services",
+    description=(
+        "List allowed service names, aliases, dependencies, signals, "
+        "and metric intents."
+    ),
+)(list_services)
+mcp_server.tool(
+    name="search_traces",
+    description="Search bounded Jaeger traces for a catalog service and time range.",
+)(search_traces)
+mcp_server.tool(
+    name="search_logs",
+    description=(
+        "Search bounded redacted application logs by service, severity, time, "
+        "and optional trace ID."
+    ),
+)(search_logs)
+mcp_server.tool(
+    name="search_changes",
+    description="Find flag changes by environment, service, and time window.",
+)(search_changes)
+mcp_server.tool(name="query_onset")(query_onset)
 app = mcp_server.streamable_http_app()
 
 

@@ -1,21 +1,17 @@
-# OpsPilot local infrastructure: PostgreSQL.
-#
-# Run from the repository root:
-#   docker compose -f infra/docker/docker-compose.yml up -d
-#
-# Every variable has a default, so the stack also starts without a .env file.
+# Shared Compose manifest for OpsPilot development and release deployments.
 
 name: opspilot
 
 services:
   postgres:
-    image: postgres:17
-    container_name: opspilot-postgres
+    image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-opspilot}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opspilot_dev_password}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       POSTGRES_DB: ${POSTGRES_DB:-opspilot}
+    secrets:
+      - postgres_password
     ports:
       # Bound to localhost only, so the database is not exposed on your network.
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
@@ -30,10 +26,16 @@ services:
 
   api:
     build: ../..
+    image: ${OPSPILOT_IMAGE:-opspilot:0.1.0}
     restart: unless-stopped
     command: ["uvicorn", "opspilot.apps.api.main:local_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     environment:
-      OPSPILOT_DATABASE_DSN: postgresql://${POSTGRES_USER:-opspilot}:${POSTGRES_PASSWORD:-opspilot_dev_password}@postgres:5432/${POSTGRES_DB:-opspilot}
+      OPSPILOT_TRACING: ${OPSPILOT_TRACING:-otlp}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://host.docker.internal:49402}
+      OPSPILOT_API_CREDENTIALS: /run/secrets/api_credentials
+      OPSPILOT_DB_USER: ${POSTGRES_USER:-opspilot}
+      OPSPILOT_DB_NAME: ${POSTGRES_DB:-opspilot}
+      OPSPILOT_DB_PASSWORD_FILE: /run/secrets/postgres_password
       OPSPILOT_INGESTION_LAG_SECONDS: ${OPSPILOT_INGESTION_LAG_SECONDS:-120}
       JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-90}
       JOB_HEARTBEAT_SECONDS: ${JOB_HEARTBEAT_SECONDS:-30}
@@ -43,20 +45,42 @@ services:
       JOB_RETRY_MAX_SECONDS: ${JOB_RETRY_MAX_SECONDS:-300}
       EVENT_STREAM_HEARTBEAT_SECONDS: ${EVENT_STREAM_HEARTBEAT_SECONDS:-15}
       DATABASE_CONNECT_TIMEOUT_SECONDS: ${DATABASE_CONNECT_TIMEOUT_SECONDS:-5}
+    secrets:
+      - api_credentials
+      - postgres_password
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${OPSPILOT_API_PORT:-8000}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
     depends_on:
       postgres:
         condition: service_healthy
 
   worker:
     build: ../..
+    image: ${OPSPILOT_IMAGE:-opspilot:0.1.0}
     restart: unless-stopped
-    stop_grace_period: 55s
+    stop_grace_period: 210s
     command: ["python", "-m", "opspilot.apps.worker.main"]
     environment:
-      OPSPILOT_DATABASE_DSN: postgresql://${POSTGRES_USER:-opspilot}:${POSTGRES_PASSWORD:-opspilot_dev_password}@postgres:5432/${POSTGRES_DB:-opspilot}
+      OPSPILOT_TRACING: ${OPSPILOT_TRACING:-otlp}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://host.docker.internal:49402}
+      OPSPILOT_DB_USER: ${POSTGRES_USER:-opspilot}
+      OPSPILOT_DB_NAME: ${POSTGRES_DB:-opspilot}
+      OPSPILOT_DB_PASSWORD_FILE: /run/secrets/postgres_password
       OPSPILOT_MCP_URL: http://mcp:8001/mcp
+      OPSPILOT_MODEL_ENDPOINT: ${OPSPILOT_MODEL_ENDPOINT:-}
+      OPSPILOT_MODEL: ${OPSPILOT_MODEL:-}
+      OPSPILOT_MODEL_INPUT_USD_PER_MILLION: ${OPSPILOT_MODEL_INPUT_USD_PER_MILLION:-}
+      OPSPILOT_MODEL_OUTPUT_USD_PER_MILLION: ${OPSPILOT_MODEL_OUTPUT_USD_PER_MILLION:-}
+      OPSPILOT_MODEL_TOKEN: ${OPSPILOT_MODEL_TOKEN:-}
+      OPSPILOT_ENVIRONMENT: ${OPSPILOT_ENVIRONMENT:-demo}
+      OPSPILOT_SERVICE_CATALOG: ${OPSPILOT_SERVICE_CATALOG:-}
       JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-90}
       JOB_HEARTBEAT_SECONDS: ${JOB_HEARTBEAT_SECONDS:-30}
       WORKER_IDLE_SCAN_SECONDS: ${WORKER_IDLE_SCAN_SECONDS:-60}
@@ -64,6 +88,10 @@ services:
       JOB_RETRY_BASE_SECONDS: ${JOB_RETRY_BASE_SECONDS:-5}
       JOB_RETRY_MAX_SECONDS: ${JOB_RETRY_MAX_SECONDS:-300}
       DATABASE_CONNECT_TIMEOUT_SECONDS: ${DATABASE_CONNECT_TIMEOUT_SECONDS:-5}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    secrets:
+      - postgres_password
     depends_on:
       postgres:
         condition: service_healthy
@@ -72,11 +100,19 @@ services:
 
   mcp:
     build: ../..
+    image: ${OPSPILOT_IMAGE:-opspilot:0.1.0}
     restart: unless-stopped
     command: ["uvicorn", "opspilot.apps.mcp.main:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
+      OPSPILOT_TELEMETRY_CREDENTIALS: /run/secrets/telemetry_credentials
       OPSPILOT_PROMETHEUS_URL: ${OPSPILOT_PROMETHEUS_URL:-http://host.docker.internal:9090}
+      OPSPILOT_JAEGER_URL: ${OPSPILOT_JAEGER_URL:-http://host.docker.internal:50070/jaeger/ui}
+      OPSPILOT_OPENSEARCH_URL: ${OPSPILOT_OPENSEARCH_URL-http://host.docker.internal:50069}
+      OPSPILOT_LOKI_URL: ${OPSPILOT_LOKI_URL:-http://host.docker.internal:3100}
+      OPSPILOT_SERVICE_CATALOG: ${OPSPILOT_SERVICE_CATALOG:-}
       OPSPILOT_MCP_ALLOWED_HOSTS: ${OPSPILOT_MCP_ALLOWED_HOSTS:-mcp:8001}
+    secrets:
+      - telemetry_credentials
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -92,3 +128,11 @@ services:
 
 volumes:
   postgres_data:
+
+secrets:
+  api_credentials:
+    file: ${OPSPILOT_API_CREDENTIALS_FILE:-./credentials.json}
+  postgres_password:
+    file: ${OPSPILOT_DB_PASSWORD_PATH:-./postgres-password.txt}
+  telemetry_credentials:
+    file: ${OPSPILOT_TELEMETRY_CREDENTIALS_FILE:-./telemetry-anonymous.json}
