@@ -99,6 +99,19 @@
       <section id="result" hidden aria-live="polite">
         <h2>Investigation</h2>
         <div id="details"></div>
+        <button id="cancel" type="button" hidden>Cancel investigation</button>
+        <h3>Progress</h3>
+        <ol id="progress"></ol>
+        <section id="revision-box" hidden>
+          <h3>Investigate a different time window</h3>
+          <form id="revision-form">
+            <label for="window-start">Window start (local time)</label>
+            <input id="window-start" type="datetime-local" required />
+            <label for="window-end">Window end (local time)</label>
+            <input id="window-end" type="datetime-local" required />
+            <button type="submit">Create linked investigation</button>
+          </form>
+        </section>
         <h3>Report</h3>
         <p id="summary"></p>
         <div id="evidence"></div>
@@ -109,6 +122,10 @@
       const submit = document.querySelector("#submit");
       const message = document.querySelector("#message");
       const result = document.querySelector("#result");
+      const cancelButton = document.querySelector("#cancel");
+      const revisionBox = document.querySelector("#revision-box");
+      let eventSource;
+      let shownRunId;
 
       function windows(run, kind) {
         const plural = run[kind];
@@ -127,6 +144,10 @@
         result.hidden = false;
         document.querySelector("#details").replaceChildren();
         document.querySelector("#evidence").replaceChildren();
+        const progress = document.querySelector("#progress");
+        const changedRun = shownRunId !== run.investigation_id;
+        if (changedRun) progress.replaceChildren();
+        shownRunId = run.investigation_id;
         if (run.investigation_id) {
           history.replaceState(
             null,
@@ -134,22 +155,75 @@
             `/chat?investigation_id=${encodeURIComponent(run.investigation_id)}`
           );
         }
-        addDetail("Status", run.status);
+        addDetail("Status", run.status.replaceAll("_", " "));
+        if (run.revision !== undefined) addDetail("Revision", run.revision);
+        if (run.attempt !== undefined && run.max_attempts !== undefined) {
+          addDetail("Attempt", `${run.attempt} / ${run.max_attempts}`);
+        }
+        for (const revision of run.revisions || []) {
+          const link = document.createElement("a");
+          link.href = `/chat?investigation_id=${encodeURIComponent(revision.investigation_id)}`;
+          link.textContent = `Open revision ${revision.revision} (${revision.status})`;
+          link.className = "evidence";
+          document.querySelector("#details").append(link);
+        }
         addDetail("Baseline", windows(run, "baseline").join(" – "));
         addDetail("Incident", windows(run, "incident").join(" – "));
+        if (changedRun && run.incident_start && run.incident_end) {
+          const localInputValue = (value) => {
+            const date = new Date(value);
+            date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
+            return date.toISOString().slice(0, 16);
+          };
+          document.querySelector("#window-start").value = localInputValue(run.incident_start);
+          document.querySelector("#window-end").value = localInputValue(run.incident_end);
+        }
         if (run.anchor_source === "request_time") {
           addDetail("Time choice", "Using the time the request was submitted.");
         }
 
         document.querySelector("#summary").textContent =
           run.report?.summary || run.report?.message ||
-          (run.status === "queued" || run.status === "running"
-            ? "The worker is investigating…"
+          (["queued", "running", "retrying", "cancel_requested"].includes(run.status)
+            ? run.status === "retrying"
+              ? `A temporary problem occurred. The worker will retry${run.available_at ? ` after ${run.available_at}` : ""}.`
+              : run.status === "cancel_requested"
+                ? "Cancellation requested. The worker will stop at a safe point."
+                : "The worker is investigating…"
             : "No report is available.");
 
-        if (run.status === "queued" || run.status === "running") {
-          window.setTimeout(() => refreshRun(run.investigation_id), 1500);
-          return;
+        const terminal = ["completed", "failed", "cancelled"].includes(run.status);
+        cancelButton.hidden = terminal || run.status === "cancel_requested";
+        revisionBox.hidden = false;
+        if (!terminal && eventSource?.url !== new URL(
+          `/v1/investigations/${encodeURIComponent(run.investigation_id)}/events`,
+          location.href
+        ).href) {
+          eventSource?.close();
+          eventSource = new EventSource(
+            `/v1/investigations/${encodeURIComponent(run.investigation_id)}/events`
+          );
+          eventSource.onopen = () => {
+            if (message.textContent.includes("reconnecting")) {
+              message.textContent = "Progress stream reconnected.";
+            }
+          };
+          eventSource.onerror = () => {
+            message.textContent = "Progress stream interrupted; reconnecting…";
+          };
+          eventSource.addEventListener("progress", (event) => {
+            const update = JSON.parse(event.data);
+            const row = document.createElement("li");
+            const when = update.recorded_at
+              ? new Date(update.recorded_at).toLocaleTimeString()
+              : "";
+            row.textContent = `${when} ${update.message || update.status}`.trim();
+            progress.append(row);
+            refreshRun(run.investigation_id);
+          });
+        } else if (terminal) {
+          eventSource?.close();
+          eventSource = undefined;
         }
         for (const evidence of run.evidence || []) {
           const link = document.createElement("a");
@@ -175,6 +249,71 @@
           message.textContent = error.message;
         }
       }
+
+      cancelButton.addEventListener("click", async () => {
+        if (!shownRunId) return;
+        cancelButton.disabled = true;
+        try {
+          const response = await fetch(
+            `/v1/investigations/${encodeURIComponent(shownRunId)}/cancel`,
+            { method: "POST" }
+          );
+          const document = await response.json();
+          if (!response.ok) throw new Error(document.detail || "Could not cancel.");
+          show(await (await fetch(`/v1/investigations/${encodeURIComponent(shownRunId)}`)).json());
+        } catch (error) {
+          message.className = "error";
+          message.textContent = error.message;
+        } finally {
+          cancelButton.disabled = false;
+        }
+      });
+
+      document.querySelector("#revision-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!shownRunId) return;
+        const start = new Date(document.querySelector("#window-start").value);
+        const end = new Date(document.querySelector("#window-end").value);
+        const body = JSON.stringify({
+          window_start: start.toISOString(),
+          window_end: end.toISOString(),
+        });
+        const storageKey = "opspilot-pending-revision";
+        const pending = JSON.parse(sessionStorage.getItem(storageKey) || "null");
+        const key = pending?.parent === shownRunId && pending.body === body
+          ? pending.key
+          : crypto.randomUUID();
+        sessionStorage.setItem(storageKey, JSON.stringify({
+          parent: shownRunId,
+          key,
+          body,
+        }));
+        try {
+          const response = await fetch(
+            `/v1/investigations/${encodeURIComponent(shownRunId)}/revisions`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "Idempotency-Key": key,
+              },
+              body,
+            }
+          );
+          const document = await response.json();
+          if (!response.ok) {
+            sessionStorage.removeItem(storageKey);
+            throw new Error(document.detail || "Could not revise window.");
+          }
+          sessionStorage.removeItem(storageKey);
+          message.textContent = "Linked investigation created.";
+          show(document);
+          await refreshRun(document.investigation_id);
+        } catch (error) {
+          message.className = "error";
+          message.textContent = error.message;
+        }
+      });
 
       form.addEventListener("submit", async (event) => {
         event.preventDefault();

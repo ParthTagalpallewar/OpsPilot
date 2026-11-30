@@ -2,7 +2,7 @@
 
 OpsPilot is a learning project for evidence-backed service investigations. An engineer asks a question in plain language, optionally supplies a time, and receives a report backed by telemetry evidence.
 
-The Phase 1 vertical slice supports checkout request error-rate investigations. It uses a deterministic planner rule, a standalone MCP telemetry service, a PostgreSQL job table, and a separate worker. It does not call an LLM in Phase 1. See [the HLD](Documentation/HLD.md), [the Phase 1 LLD](Documentation/phase-1/LLD.md), and [the implementation phases](Documentation/implementation-phases.md).
+The Phase 1 vertical slice supports checkout request error-rate investigations. Phase 2 adds recoverable PostgreSQL jobs, worker leases, retries, durable progress, cancellation, and linked time-window revisions. It uses a deterministic planner rule and a standalone MCP telemetry service; it does not call an LLM in these phases. See [the HLD](Documentation/HLD.md), [the Phase 1 LLD](Documentation/phase-1/LLD.md), [the Phase 2 LLD](Documentation/phase2/LLD.md), and [the implementation phases](Documentation/implementation-phases.md).
 
 ## Services
 
@@ -13,7 +13,7 @@ The Phase 1 vertical slice supports checkout request error-rate investigations. 
 | `mcp` | Exposes the typed `query_metrics` MCP tool and queries Prometheus. |
 | `postgres` | Stores investigations, jobs, evidence, reports, and progress events. |
 
-The API and chat UI are one service. The worker and MCP server are separate processes. PostgreSQL is the workflow database and queue in development and production. `LISTEN`/`NOTIFY` wakes workers quickly; a 60-second database scan recovers from missed notifications. The job row is the durable source of truth.
+The API and chat UI are one service. The worker and MCP server are separate processes. PostgreSQL is the workflow database and queue in development and production. `LISTEN`/`NOTIFY` wakes workers quickly; a database scan (up to 60 seconds while idle) recovers from missed notifications. The job row is the durable source of truth. Each worker claim has an expiring lease and fencing token, so a stale worker cannot publish after another worker takes over.
 
 ## Run with Docker Compose
 
@@ -60,6 +60,46 @@ curl http://127.0.0.1:8000/v1/investigations/INVESTIGATION_ID/evidence/EVIDENCE_
 
 The `/chat` page keeps the investigation ID in its URL so it can reload the saved status and report after a browser refresh. Reusing the same idempotency key with the same question/time returns the original run; reusing it for different input returns `409 Conflict`.
 
+## Follow progress, cancel, or revise a time window
+
+Progress events are saved in PostgreSQL. Follow them from a terminal with Server-Sent Events; reconnecting with the last event ID replays events that arrived while disconnected:
+
+```bash
+curl -N -H 'Accept: text/event-stream' \
+  http://127.0.0.1:8000/v1/investigations/INVESTIGATION_ID/events
+```
+
+Cancel a run with:
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/investigations/INVESTIGATION_ID/cancel
+```
+
+To investigate a different time range, create a linked revision. The original run keeps its own window, evidence, and report. An active parent run receives a cancellation request when the new revision is accepted.
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/investigations/INVESTIGATION_ID/revisions \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: checkout-window-edit-001' \
+  -d '{"window_start":"2026-11-29T12:00:00Z","window_end":"2026-11-29T12:15:00Z"}'
+```
+
+The revision API accepts a timezone-aware window between one second and one hour, ending far enough in the past to account for configured ingestion lag. The baseline is the same duration immediately before the selected window. Creating a revision cancels older ready work and requests cancellation of older running work in that investigation chain. The API returns the new investigation ID; use it to follow progress and read the separate report.
+
+## Try the isolated Phase 3 MCP demo
+
+The production app currently has one Prometheus MCP tool. This separate, fixture-backed demo previews the next phase: a deterministic planner calls metrics first, then traces, then a log search correlated with the trace ID. It makes no LLM calls and does not connect to OpsPilot's database or live telemetry backends.
+
+From the repository root, run:
+
+```bash
+uv run python -m examples.phase3_mcp_demo.client "Why did checkout fail?"
+```
+
+The client starts the MCP fixture server over stdio, discovers its three tools, makes the bounded calls, and prints a reduced incident summary with evidence. This demo is kept under `examples/` and is not wired into the API or production worker.
+
+Worker reliability settings can be tuned through `JOB_LEASE_SECONDS` (default 90), `JOB_HEARTBEAT_SECONDS` (default 30), `JOB_MAX_ATTEMPTS` (default 5), `JOB_RETRY_BASE_SECONDS` (default 5), `JOB_RETRY_MAX_SECONDS` (default 300), and `WORKER_IDLE_SCAN_SECONDS` (default 60). The heartbeat must be shorter than the lease. Retry time is stored in PostgreSQL so a worker does not sleep while holding a job. `DATABASE_CONNECT_TIMEOUT_SECONDS` (default 5) bounds connection attempts so a broken database connection cannot leave a heartbeat thread waiting forever.
+
 ## Run the application processes locally
 
 Install the locked dependencies, including the PostgreSQL extra:
@@ -80,13 +120,14 @@ Set `OPSPILOT_MCP_URL=http://127.0.0.1:8001/mcp` for the worker process when it 
 
 Optional API credentials can be supplied through `OPSPILOT_API_CREDENTIALS`, a path to a JSON array of `{ "principal", "role", "token" }` objects. Roles are `operator` and `reviewer`; without this variable the API runs in local-development mode. Do not use local-development mode on an internet-accessible deployment.
 
-## Phase 1 boundaries
+## Phase 1 and 2 boundaries
 
 - The worker deterministically routes supported checkout failure/error questions to `query_metrics`.
 - MCP validates the service, intent, and time windows and queries Prometheus through a reviewed query template.
 - Empty telemetry windows produce an insufficient-evidence report; they are not described as measured zero errors.
 - An unsupported question receives an explicit unsupported outcome without an unrelated telemetry query.
-- Traces, logs, flag-change correlation, LLM planning, retries/lease recovery, editable linked runs, and evaluations are later phases.
+- Traces, logs, flag-change correlation, LLM planning, and evaluations are later phases.
+- Phase 2 handles worker crashes with leases and retries, durable reconnectable progress, cancellation, and immutable linked window revisions.
 
 ## Repository layout
 
@@ -95,6 +136,7 @@ Optional API credentials can be supplied through `OPSPILOT_API_CREDENTIALS`, a p
 | `opspilot/apps/api` | Chat UI and investigation HTTP API. |
 | `opspilot/apps/worker` | PostgreSQL queue consumer and Phase 1 investigation workflow. |
 | `opspilot/apps/mcp` | Standalone read-only Prometheus MCP tool server. |
+| `opspilot/config.py` | Validated job, retry, lease, and event-stream settings shared by API and worker. |
 | `opspilot/investigations.py` | PostgreSQL transactions for accepting, claiming, reading, and completing runs. |
 | `opspilot/time_window.py` | Deterministic time interpretation and baseline/window calculation. |
 | `migrations` | Versioned PostgreSQL schema. |

@@ -31,12 +31,14 @@ The implementation order is deliberate: build and independently verify the first
 
 ## Phase 2 — Make investigation state recoverable
 
+**Status: implementation in progress on `phase_2`.**
+
 **Depends on Phase 1. Outcome.** Multiple workers can process different investigations while users follow progress and revise the time window.
 
 - Persist state transitions, progress events, attempt counts, retry eligibility and claim ownership. Renew leases during slow operations. Require a valid claim to publish the final result.
 - Handle duplicate submissions with idempotency keys. Retry transient failures with bounded backoff and retain exhausted jobs for inspection. Save terminal status and report together.
 - Reconnect the notification listener safely, drain ready work before sleeping, and recover expired claims. Serve progress from durable events with a reconnect cursor.
-- Add window editing in chat. Keep the original window immutable, create a linked run, and request cancellation of the superseded active run.
+- Add window editing in chat. Keep each earlier window immutable, create a linked run, and cancel older active runs in the investigation chain.
 
 **Exit demonstration.** Kill a worker after it claims a job, recover it with a second worker, and confirm that only one terminal report is visible. Disconnect and reconnect the browser. Edit the incident window and verify that both runs retain their own evidence boundaries.
 

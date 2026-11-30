@@ -1,26 +1,38 @@
 """Phase 1 chat API and UI, served from one application."""
 
+import json
 import os
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
 
+import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from opspilot.apps.api.auth import ApiAccess
-from opspilot.investigations import IdempotencyConflict, InvestigationStore
+from opspilot.investigations import (
+    IdempotencyConflict,
+    InvestigationStore,
+    RunNotFound,
+)
 from opspilot.telemetry import configure_tracing
-from opspilot.time_window import resolve_window
+from opspilot.time_window import ResolvedWindow, resolve_window
 
 
 class ChatPayload(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     question: str = Field(min_length=1, max_length=10_000)
     occurred_at: AwareDatetime | None = None
+
+
+class RevisionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    window_start: AwareDatetime
+    window_end: AwareDatetime
 
 
 def create_app(
@@ -116,11 +128,133 @@ def create_app(
         return evidence
 
     @app.get("/v1/investigations/{investigation_id}/events", dependencies=read)
-    def events(investigation_id: UUID, last_event_id: Annotated[int, Header(ge=0)] = 0):
+    def events(
+        investigation_id: UUID,
+        accept: Annotated[str | None, Header()] = None,
+        last_event_id: Annotated[int, Header(ge=0)] = 0,
+    ):
         run = store.get(str(investigation_id))
         if not run:
             raise HTTPException(404, "Investigation not found")
-        return store.events_after(str(investigation_id), last_event_id)
+        cursor = last_event_id
+        if not accept or "text/event-stream" not in accept:
+            return store.events_after(str(investigation_id), cursor)
+
+        def stream_events():
+            listener = None
+            heartbeat_seconds = store.settings.event_stream_heartbeat_seconds
+            try:
+                # Subscribe first, then query the durable log. Notifications only
+                # wake this generator; the sequence cursor is the source of truth.
+                listener = psycopg.connect(
+                    dsn,
+                    autocommit=True,
+                    connect_timeout=store.settings.database_connect_timeout_seconds,
+                )
+                listener.execute("LISTEN opspilot_run_events")
+                current = cursor
+                while True:
+                    records = store.events_after(str(investigation_id), current)
+                    for item in records:
+                        current = item["sequence"]
+                        payload = {
+                            "status": item["status"],
+                            "type": item["event_type"],
+                            "stage": item["stage"],
+                            "message": item["message"],
+                            "attempt": item["attempt"],
+                            "metadata": item["metadata"],
+                            "recorded_at": item["recorded_at"].isoformat(),
+                        }
+                        yield (
+                            f"id: {current}\nevent: progress\ndata: "
+                            f"{json.dumps(payload, separators=(',', ':'))}\n\n"
+                        )
+                    if len(records) == 100:
+                        continue
+                    status = store.get_status(str(investigation_id))
+                    if status is None or status in {
+                        "completed",
+                        "failed",
+                        "cancelled",
+                    }:
+                        break
+                    while True:
+                        notice = next(
+                            listener.notifies(timeout=heartbeat_seconds, stop_after=1),
+                            None,
+                        )
+                        if notice is None:
+                            yield ": keep-alive\n\n"
+                            break
+                        if notice.payload == str(investigation_id):
+                            break
+            finally:
+                if listener is not None:
+                    listener.close()
+
+        return StreamingResponse(
+            stream_events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/v1/investigations/{investigation_id}/cancel")
+    def cancel_run(
+        investigation_id: UUID,
+        principal: Annotated[str, Depends(submit_access)],
+    ):
+        document = store.request_cancel(str(investigation_id), principal)
+        if not document:
+            raise HTTPException(404, "Investigation not found")
+        return document
+
+    @app.post("/v1/investigations/{investigation_id}/revisions", status_code=202)
+    def revise_window(
+        investigation_id: UUID,
+        payload: RevisionPayload,
+        principal: Annotated[str, Depends(submit_access)],
+        http_response: Response,
+        idempotency_key: Annotated[
+            str, Header(alias="Idempotency-Key", min_length=8, max_length=128)
+        ],
+    ):
+        received = datetime.now(UTC)
+        start = payload.window_start.astimezone(UTC)
+        end = payload.window_end.astimezone(UTC)
+        lag = int(os.environ.get("OPSPILOT_INGESTION_LAG_SECONDS", "120"))
+        if start >= end:
+            raise HTTPException(422, "Window start must be before window end")
+        duration = end - start
+        if duration < timedelta(seconds=1) or duration > timedelta(hours=1):
+            raise HTTPException(422, "Window duration must be 1 second to 1 hour")
+        if end > received - timedelta(seconds=lag):
+            raise HTTPException(422, "The requested window is not queryable yet")
+        window = ResolvedWindow(
+            anchor_at=end,
+            anchor_source="explicit_time",
+            requested_start=start,
+            requested_end=end,
+            incident_start=start,
+            incident_end=end,
+            baseline_start=start - duration,
+            baseline_end=start,
+            ingestion_lag_seconds=lag,
+        )
+        try:
+            document, created = store.create_revision(
+                str(investigation_id), principal, idempotency_key, window
+            )
+        except RunNotFound:
+            raise HTTPException(404, "Investigation not found") from None
+        except IdempotencyConflict:
+            raise HTTPException(
+                409, "Idempotency key was already used with different input"
+            ) from None
+        http_response.headers["Location"] = (
+            f"/v1/investigations/{document['investigation_id']}"
+        )
+        return document | {"created": created}
 
     return app
 

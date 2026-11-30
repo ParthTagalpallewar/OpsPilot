@@ -1,18 +1,95 @@
-"""Phase 1 worker and bounded telemetry investigation workflow."""
+"""Recoverable worker and bounded telemetry investigation workflow."""
 
 import asyncio
 import json
 import logging
 import os
+import signal
+import socket
+import threading
+from contextlib import contextmanager
+from urllib.error import HTTPError, URLError
 
 import httpx
 import psycopg
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from opspilot.investigations import InvestigationStore
+from opspilot.config import JobSettings
+from opspilot.investigations import InvestigationStore, LostClaim
 
 logger = logging.getLogger(__name__)
+
+SETTINGS = JobSettings.from_env()
+
+
+class JobCancelled(Exception):
+    """Raised at a safe processing point after a persisted cancellation request."""
+
+
+@contextmanager
+def maintain_claim(store: InvestigationStore, run: dict):
+    """Renew claim ownership independently of a potentially slow MCP call."""
+    lost = threading.Event()
+    stopped = threading.Event()
+    run_id, token = run["id"], run["claim_token"]
+
+    def renew():
+        while not stopped.wait(SETTINGS.heartbeat_seconds):
+            try:
+                if not store.heartbeat(run_id, token, SETTINGS.lease_seconds):
+                    lost.set()
+                    return
+                logger.debug(
+                    "Investigation lease renewed",
+                    extra={
+                        "investigation_id": str(run_id),
+                        "attempt": run["attempt"],
+                        "worker_id": run["worker_id"],
+                    },
+                )
+                if store.is_cancel_requested(run_id, token):
+                    lost.set()
+                    return
+            except Exception:
+                logger.exception(
+                    "Worker lease heartbeat failed",
+                    extra={"investigation_id": str(run_id), "attempt": run["attempt"]},
+                )
+                lost.set()
+                return
+
+    thread = threading.Thread(target=renew, name=f"lease-{run_id}", daemon=True)
+    thread.start()
+    try:
+        yield lost
+    finally:
+        stopped.set()
+        thread.join(timeout=SETTINGS.heartbeat_seconds + 1)
+
+
+def _ensure_claim_active(store: InvestigationStore, run: dict, lost: threading.Event):
+    if lost.is_set() or store.is_cancel_requested(run["id"], run["claim_token"]):
+        raise JobCancelled
+
+
+def _is_transient_failure(error: Exception) -> bool:
+    """Retry transport faults and server throttling, but not bad client requests."""
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code == 429 or error.response.status_code >= 500
+    if isinstance(error, HTTPError):
+        return error.code == 429 or error.code >= 500
+    return isinstance(
+        error,
+        (
+            httpx.TransportError,
+            psycopg.OperationalError,
+            ConnectionError,
+            TimeoutError,
+            URLError,
+            OSError,
+        ),
+    )
 
 
 def select_tool(question: str) -> dict[str, str] | None:
@@ -145,41 +222,148 @@ def build_report(
     }
 
 
-def process_one(store: InvestigationStore) -> bool:
-    run = store.claim_next()
+def process_one(store: InvestigationStore, worker_id: str | None = None) -> bool:
+    run = store.claim_next(
+        worker_id or f"{socket.gethostname()}-{os.getpid()}",
+        SETTINGS.lease_seconds,
+    )
     if not run:
         return False
-    try:
-        selection = select_tool(run["question"])
-        result = mcp_call(run, selection) if selection else None
-        report = build_report(run, selection, result)
-        store.complete(run["id"], report, report["evidence"])
-    except Exception as exc:
-        logger.error(
-            "Investigation processing failed",
-            extra={
-                "investigation_id": run["id"],
-                "error_type": type(exc).__name__,
-            },
-        )
-        store.fail(
-            run["id"],
-            "Telemetry collection failed. Check MCP and Prometheus availability.",
-        )
+    logger.info(
+        "Investigation claimed",
+        extra={
+            "investigation_id": str(run["id"]),
+            "attempt": run["attempt"],
+            "worker_id": run["worker_id"],
+        },
+    )
+    with maintain_claim(store, run) as lost:
+        try:
+            if not store.record_progress(
+                run["id"], run["claim_token"], "plan", "Selecting the telemetry check."
+            ):
+                raise JobCancelled
+            _ensure_claim_active(store, run, lost)
+            selection = select_tool(run["question"])
+            if selection:
+                if not store.record_progress(
+                    run["id"], run["claim_token"], "collect", "Collecting telemetry."
+                ):
+                    raise JobCancelled
+                result = mcp_call(run, selection)
+            else:
+                result = None
+            _ensure_claim_active(store, run, lost)
+            report = build_report(run, selection, result)
+            if not store.record_progress(
+                run["id"], run["claim_token"], "report", "Preparing the report."
+            ):
+                raise JobCancelled
+            completed = store.complete(
+                run["id"], run["claim_token"], report, report["evidence"]
+            )
+            logger.info(
+                "Investigation processing stopped",
+                extra={
+                    "investigation_id": str(run["id"]),
+                    "attempt": run["attempt"],
+                    "outcome": "completed" if completed else "cancelled",
+                },
+            )
+        except JobCancelled:
+            store.cancel_claim(run["id"], run["claim_token"])
+            logger.info(
+                "Investigation stopped after claim loss or cancellation",
+                extra={"investigation_id": str(run["id"]), "attempt": run["attempt"]},
+            )
+        except LostClaim:
+            logger.info(
+                "Worker discarded result after losing its claim",
+                extra={"investigation_id": str(run["id"]), "attempt": run["attempt"]},
+            )
+        except Exception as exc:
+            transient = _is_transient_failure(exc)
+            logger.error(
+                "Investigation processing failed",
+                extra={
+                    "investigation_id": str(run["id"]),
+                    "attempt": run["attempt"],
+                    "error_type": type(exc).__name__,
+                },
+            )
+            try:
+                state = store.fail(
+                    run["id"],
+                    run["claim_token"],
+                    "Telemetry collection failed. Check MCP and "
+                    "Prometheus availability.",
+                    error_code=type(exc).__name__,
+                    retryable=transient,
+                )
+                logger.info(
+                    "Investigation failure recorded",
+                    extra={
+                        "investigation_id": str(run["id"]),
+                        "attempt": run["attempt"],
+                        "error_type": type(exc).__name__,
+                        "retryable": state == "retrying",
+                    },
+                )
+            except Exception:
+                logger.exception(
+                    "Could not record investigation failure",
+                    extra={
+                        "investigation_id": str(run["id"]),
+                        "attempt": run["attempt"],
+                    },
+                )
     return True
 
 
 def serve() -> None:
     dsn = os.environ["OPSPILOT_DATABASE_DSN"]
+    logging.basicConfig(
+        level=os.environ.get("OPSPILOT_LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
     store = InvestigationStore(dsn)
     store.migrate()
-    listener = psycopg.connect(dsn, autocommit=True)
-    listener.execute("LISTEN opspilot_jobs")
-    while True:
-        if process_one(store):
-            continue
-        # The job row is durable; notifications only reduce wake-up latency.
-        next(listener.notifies(timeout=60, stop_after=1), None)
+    stopping = threading.Event()
+
+    def request_stop(_signum, _frame):
+        stopping.set()
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    worker_id = os.environ.get("WORKER_ID", f"{socket.gethostname()}-{os.getpid()}")
+    reconnect_delay = 1.0
+    while not stopping.is_set():
+        listener = None
+        try:
+            # LISTEN before scanning closes the notification/scan race.
+            listener = psycopg.connect(
+                dsn,
+                autocommit=True,
+                connect_timeout=SETTINGS.database_connect_timeout_seconds,
+            )
+            listener.execute("LISTEN opspilot_jobs")
+            logger.info(
+                "Worker is listening for PostgreSQL job notifications",
+                extra={"worker_id": worker_id},
+            )
+            reconnect_delay = 1.0
+            while not stopping.is_set():
+                if process_one(store, worker_id):
+                    continue  # drain available jobs before waiting
+                wait_seconds = store.seconds_until_work(SETTINGS.idle_scan_seconds)
+                next(listener.notifies(timeout=wait_seconds, stop_after=1), None)
+        except (psycopg.Error, OSError):
+            logger.exception("Worker queue listener disconnected; reconnecting")
+            stopping.wait(reconnect_delay)
+            reconnect_delay = min(30.0, reconnect_delay * 2)
+        finally:
+            if listener is not None:
+                listener.close()
 
 
 if __name__ == "__main__":

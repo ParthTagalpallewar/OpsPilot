@@ -30,10 +30,19 @@ services:
 
   api:
     build: ../..
+    restart: unless-stopped
     command: ["uvicorn", "opspilot.apps.api.main:local_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       OPSPILOT_DATABASE_DSN: postgresql://${POSTGRES_USER:-opspilot}:${POSTGRES_PASSWORD:-opspilot_dev_password}@postgres:5432/${POSTGRES_DB:-opspilot}
       OPSPILOT_INGESTION_LAG_SECONDS: ${OPSPILOT_INGESTION_LAG_SECONDS:-120}
+      JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-90}
+      JOB_HEARTBEAT_SECONDS: ${JOB_HEARTBEAT_SECONDS:-30}
+      WORKER_IDLE_SCAN_SECONDS: ${WORKER_IDLE_SCAN_SECONDS:-60}
+      JOB_MAX_ATTEMPTS: ${JOB_MAX_ATTEMPTS:-5}
+      JOB_RETRY_BASE_SECONDS: ${JOB_RETRY_BASE_SECONDS:-5}
+      JOB_RETRY_MAX_SECONDS: ${JOB_RETRY_MAX_SECONDS:-300}
+      EVENT_STREAM_HEARTBEAT_SECONDS: ${EVENT_STREAM_HEARTBEAT_SECONDS:-15}
+      DATABASE_CONNECT_TIMEOUT_SECONDS: ${DATABASE_CONNECT_TIMEOUT_SECONDS:-5}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -42,10 +51,19 @@ services:
 
   worker:
     build: ../..
+    restart: unless-stopped
+    stop_grace_period: 55s
     command: ["python", "-m", "opspilot.apps.worker.main"]
     environment:
       OPSPILOT_DATABASE_DSN: postgresql://${POSTGRES_USER:-opspilot}:${POSTGRES_PASSWORD:-opspilot_dev_password}@postgres:5432/${POSTGRES_DB:-opspilot}
       OPSPILOT_MCP_URL: http://mcp:8001/mcp
+      JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-90}
+      JOB_HEARTBEAT_SECONDS: ${JOB_HEARTBEAT_SECONDS:-30}
+      WORKER_IDLE_SCAN_SECONDS: ${WORKER_IDLE_SCAN_SECONDS:-60}
+      JOB_MAX_ATTEMPTS: ${JOB_MAX_ATTEMPTS:-5}
+      JOB_RETRY_BASE_SECONDS: ${JOB_RETRY_BASE_SECONDS:-5}
+      JOB_RETRY_MAX_SECONDS: ${JOB_RETRY_MAX_SECONDS:-300}
+      DATABASE_CONNECT_TIMEOUT_SECONDS: ${DATABASE_CONNECT_TIMEOUT_SECONDS:-5}
     depends_on:
       postgres:
         condition: service_healthy
@@ -54,6 +72,7 @@ services:
 
   mcp:
     build: ../..
+    restart: unless-stopped
     command: ["uvicorn", "opspilot.apps.mcp.main:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
       OPSPILOT_PROMETHEUS_URL: ${OPSPILOT_PROMETHEUS_URL:-http://host.docker.internal:9090}
