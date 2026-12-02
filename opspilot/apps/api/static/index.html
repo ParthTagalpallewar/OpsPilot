@@ -275,7 +275,7 @@
               <div class="access-panel">
                 <label for="access-token">Access token</label>
                 <input id="access-token" type="password" autocomplete="off" />
-                <p class="muted">Enter your operator token to submit or open an investigation.</p>
+                <p class="muted" id="access-help" aria-live="polite">Enter your operator token to submit or open an investigation.</p>
                 <button class="secondary" type="button" id="apply-access">Apply token</button>
               </div>
             </details>
@@ -382,6 +382,9 @@
         metrics: "Metrics", traces: "Traces", logs: "Logs", changes: "Flag changes",
         plan: "Worker", correlate: "Worker", report: "Report",
       };
+      const accessHelp = document.querySelector("#access-help");
+      const accessHint = accessHelp.textContent;
+      let appliedToken = "";
       let activeStream;
       let shownRunId;
       let runStatus;
@@ -453,8 +456,8 @@
 
       function apiFetch(path, options = {}) {
         const headers = new Headers(options.headers);
-        if (accessToken.value.trim()) {
-          headers.set("Authorization", "Bearer " + accessToken.value.trim());
+        if (appliedToken) {
+          headers.set("Authorization", "Bearer " + appliedToken);
         }
         return fetch(path, { ...options, headers, cache: "no-store" });
       }
@@ -818,10 +821,10 @@
 
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
-        if (!accessToken.value.trim()) {
+        if (!appliedToken) {
           access.open = true;
           accessToken.focus();
-          setMessage("Enter an access token to start an investigation.", true);
+          accessHelp.textContent = "Apply a valid token before starting an investigation.";
           return;
         }
         submit.disabled = true;
@@ -854,6 +857,15 @@
           const payload = await response.json();
           if (!response.ok) {
             sessionStorage.removeItem("opspilot-pending-submission");
+            if (response.status === 401) {
+              appliedToken = "";
+              access.dataset.filled = "false";
+              accessHelp.textContent = "This token is no longer valid. Enter a valid token and apply it.";
+              access.open = true;
+              accessToken.focus();
+              accessToken.select();
+              throw new Error("Invalid access token. Enter your operator token, then click Investigate again.");
+            }
             throw new Error(payload.detail || "Request failed.");
           }
           sessionStorage.removeItem("opspilot-pending-submission");
@@ -876,14 +888,40 @@
         access.open = true;
         setMessage("Enter your access token to load the saved investigation.");
       }
-      function applyToken() {
-        const hasToken = Boolean(accessToken.value.trim());
-        access.dataset.filled = String(hasToken);
-        if (!hasToken) {
-          setMessage("Enter an access token.", true);
+      async function applyToken() {
+        const token = accessToken.value.trim();
+        access.open = true;
+        if (!token) {
+          accessHelp.textContent = "Enter an access token.";
           accessToken.focus();
           return;
         }
+        accessHelp.textContent = "Checking token…";
+        try {
+          const response = await fetch("/v1/access", {
+            headers: { Authorization: "Bearer " + token },
+            cache: "no-store",
+          });
+          if (accessToken.value.trim() !== token) return;
+          if (!response.ok) {
+            throw new Error(response.status === 401
+              ? "Invalid token. Enter a valid token and click Apply token again."
+              : "Could not check the token. Try again.");
+          }
+        } catch (error) {
+          if (accessToken.value.trim() !== token) return;
+          appliedToken = "";
+          access.dataset.filled = "false";
+          accessHelp.textContent = error instanceof TypeError
+            ? "Could not reach the API. Try again." : error.message;
+          access.open = true;
+          accessToken.focus();
+          accessToken.select();
+          return;
+        }
+        appliedToken = token;
+        access.dataset.filled = "true";
+        accessHelp.textContent = accessHint;
         access.open = false;
         setMessage("");
         activeStream?.controller.abort();
@@ -892,7 +930,9 @@
         else question.focus();
       }
       accessToken.addEventListener("input", () => {
-        access.dataset.filled = String(Boolean(accessToken.value.trim()));
+        appliedToken = "";
+        access.dataset.filled = "false";
+        accessHelp.textContent = accessHint;
       });
       accessToken.addEventListener("keydown", (event) => {
         if (event.key === "Enter") applyToken();

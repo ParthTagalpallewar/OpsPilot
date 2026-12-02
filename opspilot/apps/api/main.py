@@ -77,6 +77,10 @@ def create_app(
     def chat():
         return FileResponse(Path(__file__).with_name("static") / "index.html")
 
+    @app.get("/v1/access", status_code=204)
+    def check_access(_principal: Annotated[str, Depends(read)]):
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
     @app.post("/v1/chat", status_code=202)
     @instrument("api.intake")
     def ask(
@@ -100,11 +104,13 @@ def create_app(
                     os.environ.get("OPSPILOT_INGESTION_LAG_SECONDS", "120")
                 ),
             )
+            # Keep the optional time selected in the UI as a UTC string.
             explicit_time = (
                 payload.occurred_at.astimezone(UTC).isoformat()
                 if payload.occurred_at
                 else None
             )
+            # Link the run to the authenticated requester and submission key.
             document, created = store.accept(
                 principal, idempotency_key, question, received, window, explicit_time
             )

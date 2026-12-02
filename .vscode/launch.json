@@ -1,73 +1,14 @@
 {
     "version": "0.2.0",
-    "compounds": [
-        {
-            "name": "Phase 1: API + Worker + MCP",
-            "configurations": [
-                "OpsPilot: API",
-                "OpsPilot: Worker",
-                "OpsPilot: MCP"
-            ],
-            "stopAll": true
-        }
-    ],
     "configurations": [
         {
-            "name": "OpsPilot: API",
+            "name": "OpsPilot: live chat API",
             "type": "debugpy",
             "request": "launch",
             "python": "${workspaceFolder}/.venv/bin/python",
-            "module": "uvicorn",
-            "args": [
-                "opspilot.apps.api.main:local_app",
-                "--factory",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "8000"
-            ],
             "cwd": "${workspaceFolder}",
-            "env": {
-                "OPSPILOT_DATABASE_DSN": "postgresql://opspilot:opspilot_dev_password@127.0.0.1:5432/opspilot",
-                "OPSPILOT_INGESTION_LAG_SECONDS": "120"
-            },
-            "console": "integratedTerminal",
-            "justMyCode": true
-        },
-        {
-            "name": "OpsPilot: Worker",
-            "type": "debugpy",
-            "request": "launch",
-            "python": "${workspaceFolder}/.venv/bin/python",
-            "module": "opspilot.apps.worker.main",
-            "cwd": "${workspaceFolder}",
-            "env": {
-                "OPSPILOT_DATABASE_DSN": "postgresql://opspilot:opspilot_dev_password@127.0.0.1:5432/opspilot",
-                "OPSPILOT_MCP_URL": "http://127.0.0.1:8001/mcp"
-            },
-            "console": "integratedTerminal",
-            "justMyCode": true
-        },
-        {
-            "name": "OpsPilot: MCP",
-            "type": "debugpy",
-            "request": "launch",
-            "python": "${workspaceFolder}/.venv/bin/python",
-            "module": "uvicorn",
-            "args": [
-                "opspilot.apps.mcp.main:app",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "8001"
-            ],
-            "cwd": "${workspaceFolder}",
-            "env": {
-                "OPSPILOT_PROMETHEUS_URL": "http://127.0.0.1:9090",
-                "OPSPILOT_MCP_ALLOWED_HOSTS": "127.0.0.1:8001"
-            },
-            "console": "integratedTerminal",
-            "justMyCode": true
+            "code": "import os, pathlib, uvicorn; os.environ['PGPASSWORD'] = pathlib.Path(os.environ['OPSPILOT_DB_PASSWORD_FILE']).read_text().rstrip('\\r\\n'); uvicorn.run('opspilot.apps.api.main:local_app', factory=True, host='127.0.0.1', port=8010)",
+            "envFile": "${workspaceFolder}/.vscode/.env"
         }
     ]
 }

@@ -52,10 +52,19 @@ class InvestigationStore:
         return psycopg.connect(self.dsn, **options)
 
     def migrate(self) -> None:
-        """Apply ordered SQL migrations once, preserving existing Phase 1 rows."""
+        """Bring an existing database up to date by applying missing SQL files.
+
+        Store each successful file name in schema_migrations. Run the file and
+        record its name in the same transaction so they succeed or roll back
+        together.
+        """
+        # Run numbered files in order so later changes can build on earlier ones.
         files = sorted(MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql"))
         if self.migration_path is not None:
+            # A caller can supply one SQL file in place of the usual list.
             files = [self.migration_path]
+        # Create the history table first so a fresh database has somewhere to
+        # record its completed migrations.
         with self._connect() as conn:
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -64,13 +73,19 @@ class InvestigationStore:
                 )"""
             )
         for path in files:
+            # Give each migration its own transaction.
             with self._connect() as conn:
+                # Wait for any API or worker holding the shared migration lock.
+                # PostgreSQL releases this lock when the transaction ends.
                 conn.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK_ID,))
+                # Check after taking the lock in case another process applied
+                # this file while we were waiting. SELECT 1 checks for a row.
                 applied = conn.execute(
                     "SELECT 1 FROM schema_migrations WHERE version=%s", (path.name,)
                 ).fetchone()
                 if applied:
                     continue
+                # Execute the SQL file, then record its name only if it succeeds.
                 conn.execute(path.read_text(encoding="utf-8"))
                 conn.execute(
                     "INSERT INTO schema_migrations(version) VALUES (%s)",
@@ -209,6 +224,12 @@ class InvestigationStore:
 
     @staticmethod
     def _public(row: dict) -> dict:
+        """Prepare an investigation row for the API response.
+
+        Copy the fields the API can expose, rename id to investigation_id,
+        redact the question in both the row and the report, and convert
+        top-level timestamps and UUIDs to strings for JSON.
+        """
         fields = (
             "id",
             "question",
@@ -316,6 +337,8 @@ class InvestigationStore:
                     {"error_code": "lease_expired"},
                 )
 
+            # Lock the selected row until commit. Skip rows another transaction
+            # already holds so workers can claim different jobs concurrently.
             job = conn.execute(
                 """SELECT * FROM investigation_jobs
                 WHERE (status IN ('ready','retryable') AND available_at <= now())
@@ -368,6 +391,7 @@ class InvestigationStore:
             return run
 
     def ready_queue_snapshot(self) -> tuple[int, float]:
+        """Return the eligible job count and longest eligible wait in seconds."""
         with self._connect() as conn:
             depth, oldest = conn.execute(
                 """SELECT count(*),
@@ -806,6 +830,18 @@ class InvestigationStore:
         key: str,
         window: ResolvedWindow,
     ) -> tuple[dict, bool]:
+        """Queue a new investigation for the same question with a new time window.
+
+        Verify that the requester owns the parent run. Give the new run its own ID
+        and link it to the parent and the first run in the chain.
+
+        Cancel earlier jobs in the chain that are waiting. Ask running jobs to
+        stop. Save the new run, its job, and the cancellation changes together,
+        then notify the worker when the transaction commits.
+
+        Return the investigation and True when a new run is created. If the same
+        submission key and input are retried, return the existing run and False.
+        """
         normalized = json.dumps(
             {
                 "parent_id": parent_id,
