@@ -523,7 +523,7 @@ def build_collection_graph():
     graph.add_node("traces", collect_traces)
     graph.add_node("logs", collect_logs)
     graph.add_node("changes", collect_changes)
-    
+
     graph.add_edge(START, "metrics")
     graph.add_conditional_edges("metrics", next_after_metrics, ["traces", "changes"])
     graph.add_edge("traces", "logs")
