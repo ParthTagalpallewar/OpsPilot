@@ -1,5 +1,6 @@
 import pytest
 
+from opspilot.apps.mcp import backends
 from opspilot.apps.mcp import main as mcp
 
 BASELINE = ["2026-11-30T10:00:00Z", "2026-11-30T10:10:00Z"]
@@ -15,36 +16,37 @@ def test_metrics_tool_calculates_rates_and_preserves_provenance(monkeypatch):
         queries.append(promql)
         return next(values)
 
-    monkeypatch.setattr(mcp, "_query", fake_query)
+    monkeypatch.setattr(backends, "_instant_query", fake_query)
     result = mcp.query_metrics("checkout", "request_error_rate", BASELINE, INCIDENT)
 
     before, during = result["records"]
     assert before["rate_percent"] == 0.0
-    assert before["absent_error_series_means_zero"] is True
+    assert before["error_series_absent"] is True
     assert during["requests"] == 100.0
     assert during["errors"] == 8.0
     assert during["rate_percent"] == 8.0
     assert before["source"] == during["source"] == "prometheus"
-    assert before["template_version"] == mcp.TEMPLATE_VERSION
+    assert before["template_version"] == "generic-span-metrics-v1"
     assert all('service_name="checkout"' in query for query in queries)
+    assert all("span_name=" not in query for query in queries)
     assert "[600000ms]" in queries[0]
 
 
 def test_no_series_is_not_claimed_as_a_measured_zero(monkeypatch):
     monkeypatch.setenv("OPSPILOT_PROMETHEUS_URL", "http://prometheus:9090")
-    monkeypatch.setattr(mcp, "_query", lambda *_: None)
+    monkeypatch.setattr(backends, "_instant_query", lambda *_: None)
 
     result = mcp.query_metrics("checkout", "request_error_rate", BASELINE, INCIDENT)
 
-    assert [record["reason"] for record in result["records"]] == [
-        "no_samples",
-        "no_samples",
+    assert [record["status"] for record in result["records"]] == [
+        "empty",
+        "empty",
     ]
     assert [record["rate_percent"] for record in result["records"]] == [None, None]
 
 
 @pytest.mark.parametrize(
-    "service,intent,baseline,incident",
+    "service,metric_name,baseline,incident",
     [
         ("unknown-service", "request_error_rate", BASELINE, INCIDENT),
         ("checkout", "raw_promql", BASELINE, INCIDENT),
@@ -53,11 +55,11 @@ def test_no_series_is_not_claimed_as_a_measured_zero(monkeypatch):
     ],
 )
 def test_rejects_unapproved_or_invalid_query_inputs(
-    monkeypatch, service, intent, baseline, incident
+    monkeypatch, service, metric_name, baseline, incident
 ):
     monkeypatch.setenv("OPSPILOT_PROMETHEUS_URL", "http://prometheus:9090")
     with pytest.raises(ValueError):
-        mcp.query_metrics(service, intent, baseline, incident)
+        mcp.query_metrics(service, metric_name, baseline, incident)
 
 
 def test_mcp_handshake_discovery_and_call(monkeypatch):
@@ -70,7 +72,7 @@ def test_mcp_handshake_discovery_and_call(monkeypatch):
 
     monkeypatch.setenv("OPSPILOT_PROMETHEUS_URL", "http://prometheus:9090")
     values = iter([200.0, None, 100.0, 8.0])
-    monkeypatch.setattr(mcp, "_query", lambda *_: next(values))
+    monkeypatch.setattr(backends, "_instant_query", lambda *_: next(values))
 
     def client_factory(headers=None, timeout=None, auth=None):
         return httpx.AsyncClient(
@@ -95,7 +97,7 @@ def test_mcp_handshake_discovery_and_call(monkeypatch):
                             "query_metrics",
                             {
                                 "service": "checkout",
-                                "intent": "request_error_rate",
+                                "metric_name": "request_error_rate",
                                 "baseline": BASELINE,
                                 "incident": INCIDENT,
                             },

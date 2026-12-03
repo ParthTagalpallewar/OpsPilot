@@ -56,15 +56,19 @@ def evidence_signals(records: list[dict]) -> list[Signal]:
                 Signal(service, "failed_span", (record["id"],)),
             )
         elif record.get("type") == "metric_observation":
-            intent = record.get("intent")
-            if intent in {"request_error_rate", "latency_p95"}:
-                measurements.setdefault((service, intent), {})[record["phase"]] = record
-    for (service, intent), windows in measurements.items():
+            metric_name = record.get("metric_name")
+            if metric_name in {"request_error_rate", "latency_p95"}:
+                measurements.setdefault((service, metric_name), {})[record["phase"]] = (
+                    record
+                )
+    for (service, metric_name), windows in measurements.items():
         baseline, incident = windows.get("baseline"), windows.get("incident")
         if baseline is None or incident is None:
             continue
         before, after = baseline["value"], incident["value"]
-        symptom = "latency_increase" if intent == "latency_p95" else "error_increase"
+        symptom = (
+            "latency_increase" if metric_name == "latency_p95" else "error_increase"
+        )
         if after > before * (1.2 if symptom == "latency_increase" else 1):
             signals[service, symptom] = Signal(
                 service, symptom, (baseline["id"], incident["id"])
@@ -91,7 +95,7 @@ def suggest_checks(report: dict, evidence: list[dict]) -> tuple[list[dict], list
                 "id": citation,
                 "type": "runbook_excerpt",
                 "source": "runbook",
-                "intent": "suggest_check",
+                "operation_name": "suggest_check",
                 "title": entry.title,
                 "excerpt": entry.check,
                 "runbook_id": entry.id,

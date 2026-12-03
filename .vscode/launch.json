@@ -9,6 +9,49 @@
             "cwd": "${workspaceFolder}",
             "code": "import os, pathlib, uvicorn; os.environ['PGPASSWORD'] = pathlib.Path(os.environ['OPSPILOT_DB_PASSWORD_FILE']).read_text().rstrip('\\r\\n'); uvicorn.run('opspilot.apps.api.main:local_app', factory=True, host='127.0.0.1', port=8010)",
             "envFile": "${workspaceFolder}/.vscode/.env"
+        },
+        {
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "cwd": "${workspaceFolder}",
+            "envFile": "${workspaceFolder}/.vscode/.env",
+            "name": "OpsPilot: local MCP",
+            "module": "uvicorn",
+            "args": [
+                "opspilot.apps.mcp.main:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8001"
+            ],
+            "env": {
+                "OPSPILOT_PROMETHEUS_URL": "http://127.0.0.1:9090",
+                "OPSPILOT_JAEGER_URL": "http://127.0.0.1:63164/jaeger/ui",
+                "OPSPILOT_OPENSEARCH_URL": "http://127.0.0.1:63163"
+            }
+        },
+        {
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "cwd": "${workspaceFolder}",
+            "envFile": "${workspaceFolder}/.vscode/.env",
+            "name": "OpsPilot: local worker",
+            "code": "import os, pathlib; os.environ['PGPASSWORD'] = pathlib.Path(os.environ['OPSPILOT_DB_PASSWORD_FILE']).read_text().rstrip('\\r\\n'); from opspilot.apps.worker.main import serve; serve()",
+            "env": {
+                "OPSPILOT_MCP_URL": "http://127.0.0.1:8001/mcp"
+            }
+        }
+    ],
+    "compounds": [
+        {
+            "name": "OpsPilot: debug worker and MCP",
+            "configurations": [
+                "OpsPilot: local MCP",
+                "OpsPilot: local worker"
+            ],
+            "stopAll": true
         }
     ]
 }

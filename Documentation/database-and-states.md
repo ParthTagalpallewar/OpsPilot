@@ -2,7 +2,7 @@
 
 Follow one question through PostgreSQL. You click **Investigate** and ask **“Why did checkout fail?”** The API saves the question, a worker picks it up, and the browser reads the progress and report.
 
-## The five tables
+## The four tables
 
 | Table | What one row means | What to look at first |
 |---|---|---|
@@ -10,9 +10,8 @@ Follow one question through PostgreSQL. You click **Investigate** and ask **“W
 | `investigation_jobs` | One job for an investigation. The worker uses this row to find work, claim it, and record whether it should retry. | `investigation_id`, `status`, `attempt`, `available_at`, `claimed_by`, and `lease_expires_at` |
 | `run_events` | One entry in the progress history, such as “Request saved” or “A worker started this investigation.” | `sequence`, `status`, `event_type`, `stage`, and `message` |
 | `run_evidence` | One saved piece of evidence the user can open from the report. | `investigation_id`, `evidence_id`, `source`, the time window, and `payload` |
-| `schema_migrations` | One database setup file that has already been applied. The API and worker use this record during startup. | `version` and `applied_at` |
 
-The run's `id` is the `investigation_id` in the job, event, and evidence tables. The same ID lets you follow your question across all four tables. [Initial schema](../migrations/001_phase1.sql) · [Recovery and revision schema](../migrations/002_phase2_recovery.sql)
+The run's `id` is the `investigation_id` in the job, event, and evidence tables. The same ID lets you follow your question across all four tables. [Database schema](../opspilot/schema.sql)
 
 ```mermaid
 erDiagram
@@ -21,7 +20,7 @@ erDiagram
     investigation_runs ||--o{ run_evidence : "has evidence records"
 ```
 
-A time-window revision creates a new run with its own job, events, and evidence. Its `parent_investigation_id` points to the run it revises. Its `root_investigation_id` points to the first run in the chain. `schema_migrations` keeps a separate system-wide record. [Revision code](../opspilot/investigations.py#L802)
+A time-window revision creates a new run with its own job, events, and evidence. Its `parent_investigation_id` points to the run it revises. Its `root_investigation_id` points to the first run in the chain. [Revision code](../opspilot/investigations.py#L802)
 
 ---
 
@@ -88,7 +87,7 @@ One row tells the worker when to start, who owns the claim, and whether it can t
 | `model_priced_responses` | INTEGER | How many of those responses had an estimated cost. |
 | `model_cost_usd` | NUMERIC | The total estimated model cost in US dollars when pricing is configured. |
 
-The optional model counters start at zero. [Call budget columns](../migrations/003_phase5_budget.sql) · [Model usage columns](../migrations/004_model_usage.sql)
+The optional model counters start at zero. [Database schema](../opspilot/schema.sql)
 
 ### `run_events`
 
@@ -116,18 +115,13 @@ One row stores one record that the report can link to. The primary key is the pa
 | `evidence_id` | TEXT | The ID the report uses to link to this record. |
 | `source` | TEXT | Where the evidence came from, such as Prometheus or Jaeger. |
 | `service` | TEXT | The service the evidence is about, such as checkout. |
-| `intent` | TEXT | What the evidence was collected for, such as request error rate. |
+| `operation_name` | TEXT | What the evidence was collected for, such as request error rate. |
 | `window_start` | TIMESTAMPTZ | The beginning of the period this record covers. |
 | `window_end` | TIMESTAMPTZ | The end of that period. |
 | `collected_at` | TIMESTAMPTZ | When the record was collected. |
 | `payload` | JSONB | The evidence details, such as the measured error rate and its units. |
 
-### `schema_migrations`
-
-One row records one database setup file that OpsPilot already applied.
-
-| Column | Type | What it stores |
-|---|---|---|
+---|---|---|
 | `version` | TEXT | The migration file name, such as `001_phase1.sql`. Primary key. |
 | `applied_at` | TIMESTAMPTZ | When PostgreSQL recorded the migration as applied. |
 
@@ -247,7 +241,7 @@ stateDiagram-v2
     cancelled --> [*]
 ```
 
-Three names are different across the two tables. A job that is `ready` belongs to a `queued` run. A `retryable` job belongs to a `retrying` run. A `dead_letter` job belongs to a `failed` run. The other four status names are shared. [Status constraints](../migrations/002_phase2_recovery.sql)
+Three names are different across the two tables. A job that is `ready` belongs to a `queued` run. A `retryable` job belongs to a `retrying` run. A `dead_letter` job belongs to a `failed` run. The other four status names are shared. [Database schema](../opspilot/schema.sql)
 
 ---
 

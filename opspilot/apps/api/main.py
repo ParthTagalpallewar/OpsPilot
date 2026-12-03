@@ -13,8 +13,9 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from opspilot.apps.api.auth import ApiAccess
+from opspilot.apps.api.auth import require_password
 from opspilot.config import database_dsn
+from opspilot.investigation_states import InvestigationStatus
 from opspilot.investigations import (
     IdempotencyConflict,
     InvestigationStore,
@@ -39,23 +40,19 @@ class RevisionPayload(BaseModel):
 def create_app(
     dsn: str,
     *,
-    access: ApiAccess | None = None,
     store: InvestigationStore | None = None,
 ) -> FastAPI:
     store = store or InvestigationStore(dsn)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        store.migrate()
+        store.initialize_schema()
         yield
 
     app = FastAPI(title="OpsPilot", lifespan=lifespan)
-    access = access or ApiAccess()
-    submit_access = access.require("operator")
-    read = access.require("operator", "reviewer")
 
     def authorize_read(run_id: UUID, principal: str) -> None:
-        if access.enabled and not store.owns_run(str(run_id), principal):
+        if not store.owns_run(str(run_id), principal):
             raise HTTPException(404, "Investigation not found")
 
     @app.get("/health")
@@ -68,7 +65,7 @@ def create_app(
             with psycopg.connect(
                 dsn, connect_timeout=store.settings.database_connect_timeout_seconds
             ) as conn:
-                conn.execute("SELECT 1 FROM schema_migrations LIMIT 1")
+                conn.execute("SELECT 1 FROM investigation_jobs LIMIT 1")
         except psycopg.Error:
             raise HTTPException(503, "Investigation store unavailable") from None
         return {"status": "ready"}
@@ -78,7 +75,7 @@ def create_app(
         return FileResponse(Path(__file__).with_name("static") / "index.html")
 
     @app.get("/v1/access", status_code=204)
-    def check_access(_principal: Annotated[str, Depends(read)]):
+    def check_access(_principal: Annotated[str, Depends(require_password)]):
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @app.post("/v1/chat", status_code=202)
@@ -86,7 +83,7 @@ def create_app(
     def ask(
         payload: ChatPayload,
         http_response: Response,
-        principal: Annotated[str, Depends(submit_access)],
+        principal: Annotated[str, Depends(require_password)],
         idempotency_key: Annotated[
             str, Header(alias="Idempotency-Key", min_length=8, max_length=128)
         ],
@@ -134,12 +131,14 @@ def create_app(
         return response
 
     @app.get("/v1/investigations/{investigation_id}")
-    def get_run(investigation_id: UUID, principal: Annotated[str, Depends(read)]):
+    def get_run(
+        investigation_id: UUID, principal: Annotated[str, Depends(require_password)]
+    ):
         authorize_read(investigation_id, principal)
-        run = store.get(str(investigation_id))
-        if not run:
+        investigation = store.get(str(investigation_id))
+        if not investigation:
             raise HTTPException(404, "Investigation not found")
-        return run
+        return investigation
 
     @app.get(
         "/v1/investigations/{investigation_id}/evidence/{evidence_id}",
@@ -147,7 +146,7 @@ def create_app(
     def get_evidence(
         investigation_id: UUID,
         evidence_id: str,
-        principal: Annotated[str, Depends(read)],
+        principal: Annotated[str, Depends(require_password)],
     ):
         authorize_read(investigation_id, principal)
         evidence = store.get_evidence(str(investigation_id), evidence_id)
@@ -158,13 +157,13 @@ def create_app(
     @app.get("/v1/investigations/{investigation_id}/events")
     def events(
         investigation_id: UUID,
-        principal: Annotated[str, Depends(read)],
+        principal: Annotated[str, Depends(require_password)],
         accept: Annotated[str | None, Header()] = None,
         last_event_id: Annotated[int, Header(ge=0)] = 0,
     ):
         authorize_read(investigation_id, principal)
-        run = store.get(str(investigation_id))
-        if not run:
+        investigation = store.get(str(investigation_id))
+        if not investigation:
             raise HTTPException(404, "Investigation not found")
         cursor = last_event_id
         if not accept or "text/event-stream" not in accept:
@@ -204,9 +203,9 @@ def create_app(
                         continue
                     status = store.get_status(str(investigation_id))
                     if status is None or status in {
-                        "completed",
-                        "failed",
-                        "cancelled",
+                        InvestigationStatus.COMPLETED,
+                        InvestigationStatus.FAILED,
+                        InvestigationStatus.CANCELLED,
                     }:
                         break
                     while True:
@@ -232,7 +231,7 @@ def create_app(
     @app.post("/v1/investigations/{investigation_id}/cancel")
     def cancel_run(
         investigation_id: UUID,
-        principal: Annotated[str, Depends(submit_access)],
+        principal: Annotated[str, Depends(require_password)],
     ):
         document = store.request_cancel(str(investigation_id), principal)
         if not document:
@@ -243,7 +242,7 @@ def create_app(
     def revise_window(
         investigation_id: UUID,
         payload: RevisionPayload,
-        principal: Annotated[str, Depends(submit_access)],
+        principal: Annotated[str, Depends(require_password)],
         http_response: Response,
         idempotency_key: Annotated[
             str, Header(alias="Idempotency-Key", min_length=8, max_length=128)
@@ -292,7 +291,4 @@ def create_app(
 def local_app():
     configure_tracing()
     dsn = database_dsn()
-    credentials = os.environ.get("OPSPILOT_API_CREDENTIALS")
-    if not credentials:
-        raise RuntimeError("Set OPSPILOT_API_CREDENTIALS to a bearer credentials file")
-    return create_app(dsn, access=ApiAccess.from_file(Path(credentials)))
+    return create_app(dsn)

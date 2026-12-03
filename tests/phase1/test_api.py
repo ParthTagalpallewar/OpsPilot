@@ -3,20 +3,21 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from opspilot.apps.api.auth import API_PASSWORD
 from opspilot.apps.api.main import create_app
 
 
 class MemoryStore:
     def __init__(self):
-        self.run = None
-        self.migrations = 0
+        self.investigation = None
+        self.schema_initializations = 0
 
-    def migrate(self):
-        self.migrations += 1
+    def initialize_schema(self):
+        self.schema_initializations += 1
 
     def accept(self, requester, key, question, received, window, explicit_time):
         run_id = str(uuid4())
-        self.run = {
+        self.investigation = {
             "investigation_id": run_id,
             "question": question,
             "status": "queued",
@@ -29,10 +30,10 @@ class MemoryStore:
             "incident_end": window.incident_end.isoformat(),
             "received_at": received.isoformat(),
         }
-        return self.run, True
+        return self.investigation, True
 
     def get(self, _run_id):
-        return self.run
+        return self.investigation
 
     def get_evidence(self, _run_id, _evidence_id):
         return None
@@ -45,14 +46,14 @@ def test_chat_api_accepts_question_and_returns_refresh_url():
     store = MemoryStore()
     app = create_app("postgresql://unused", store=store)
 
-    with TestClient(app) as client:
+    with TestClient(app, headers={"Authorization": f"Bearer {API_PASSWORD}"}) as client:
         response = client.post(
             "/v1/chat",
             headers={"Idempotency-Key": "phase1-checkout-001"},
             json={"question": "Why did checkout fail?"},
         )
 
-    assert store.migrations == 1
+    assert store.schema_initializations == 1
     assert response.status_code == 202
     document = response.json()
     run_id = document["investigation_id"]
@@ -65,15 +66,14 @@ def test_chat_api_accepts_question_and_returns_refresh_url():
 def test_api_rejects_key_reuse_with_different_input():
     from fastapi.testclient import TestClient
 
-    from opspilot.apps.api.auth import ApiAccess
     from opspilot.investigations import IdempotencyConflict
 
     class ConflictStore(MemoryStore):
         def accept(self, *_args):
             raise IdempotencyConflict
 
-    app = create_app("postgresql://unused", access=ApiAccess(), store=ConflictStore())
-    with TestClient(app) as client:
+    app = create_app("postgresql://unused", store=ConflictStore())
+    with TestClient(app, headers={"Authorization": f"Bearer {API_PASSWORD}"}) as client:
         response = client.post(
             "/v1/chat",
             headers={"Idempotency-Key": "phase1-checkout-002"},
@@ -84,7 +84,7 @@ def test_api_rejects_key_reuse_with_different_input():
 
 def test_api_accepts_only_question_and_optional_time():
     app = create_app("postgresql://unused", store=MemoryStore())
-    with TestClient(app) as client:
+    with TestClient(app, headers={"Authorization": f"Bearer {API_PASSWORD}"}) as client:
         response = client.post(
             "/v1/chat",
             headers={"Idempotency-Key": "phase1-checkout-004"},
@@ -96,7 +96,7 @@ def test_api_accepts_only_question_and_optional_time():
 def test_explicit_time_is_persisted_as_utc_input():
     store = MemoryStore()
     app = create_app("postgresql://unused", store=store)
-    with TestClient(app) as client:
+    with TestClient(app, headers={"Authorization": f"Bearer {API_PASSWORD}"}) as client:
         response = client.post(
             "/v1/chat",
             headers={"Idempotency-Key": "phase1-checkout-003"},
@@ -109,3 +109,20 @@ def test_explicit_time_is_persisted_as_utc_input():
     assert datetime.fromisoformat(response.json()["anchor_at"]).astimezone(
         UTC
     ) == datetime(2025, 11, 30, 10, 0, tzinfo=UTC)
+
+
+def test_popup_and_submission_require_the_password():
+    app = create_app("postgresql://unused", store=MemoryStore())
+    with TestClient(app) as client:
+        for headers in ({}, {"Authorization": "Bearer incorrect"}):
+            assert client.get("/v1/access", headers=headers).status_code == 401
+            response = client.post(
+                "/v1/chat",
+                headers={**headers, "Idempotency-Key": "password-test"},
+                json={"question": "Is payment slow?"},
+            )
+            assert response.status_code == 401
+        response = client.get(
+            "/v1/access", headers={"Authorization": f"Bearer {API_PASSWORD}"}
+        )
+        assert response.status_code == 204

@@ -32,7 +32,6 @@ services:
     environment:
       OPSPILOT_TRACING: ${OPSPILOT_TRACING:-otlp}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://host.docker.internal:49402}
-      OPSPILOT_API_CREDENTIALS: /run/secrets/api_credentials
       OPSPILOT_DB_USER: ${POSTGRES_USER:-opspilot}
       OPSPILOT_DB_NAME: ${POSTGRES_DB:-opspilot}
       OPSPILOT_DB_PASSWORD_FILE: /run/secrets/postgres_password
@@ -46,7 +45,6 @@ services:
       EVENT_STREAM_HEARTBEAT_SECONDS: ${EVENT_STREAM_HEARTBEAT_SECONDS:-15}
       DATABASE_CONNECT_TIMEOUT_SECONDS: ${DATABASE_CONNECT_TIMEOUT_SECONDS:-5}
     secrets:
-      - api_credentials
       - postgres_password
     ports:
       - "127.0.0.1:${OPSPILOT_API_PORT:-8000}:8000"
@@ -130,8 +128,6 @@ volumes:
   postgres_data:
 
 secrets:
-  api_credentials:
-    file: ${OPSPILOT_API_CREDENTIALS_FILE:-./credentials.json}
   postgres_password:
     file: ${OPSPILOT_DB_PASSWORD_PATH:-./postgres-password.txt}
   telemetry_credentials:

@@ -17,12 +17,21 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from opspilot.config import JobSettings
+from opspilot.config import (
+    INVESTIGATION_TIMEOUT_SECONDS,
+    MAX_MCP_CALLS_PER_INVESTIGATION,
+    MAX_MODEL_CALLS_PER_INVESTIGATION,
+    JobSettings,
+)
 from opspilot.evidence.redaction import redact_excerpt
+from opspilot.investigation_states import (
+    InvestigationStatus,
+    JobState,
+    ProgressStage,
+)
 from opspilot.time_window import ResolvedWindow
 
-MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
-MIGRATION_LOCK_ID = 530411699
+SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
 class InvestigationStore:
@@ -31,7 +40,6 @@ class InvestigationStore:
     def __init__(
         self,
         dsn: str,
-        migration_path: Path | None = None,
         *,
         settings: JobSettings | None = None,
     ):
@@ -39,8 +47,6 @@ class InvestigationStore:
             raise ValueError("OpsPilot requires PostgreSQL via OPSPILOT_DATABASE_DSN")
         self.dsn = dsn
         self.settings = (settings or JobSettings.from_env()).validate()
-        # migration_path remains accepted for compatibility with local callers.
-        self.migration_path = migration_path
 
     def _connect(self, *, row_factory=None, autocommit: bool = False):
         options = {
@@ -51,46 +57,10 @@ class InvestigationStore:
             options["row_factory"] = row_factory
         return psycopg.connect(self.dsn, **options)
 
-    def migrate(self) -> None:
-        """Bring an existing database up to date by applying missing SQL files.
-
-        Store each successful file name in schema_migrations. Run the file and
-        record its name in the same transaction so they succeed or roll back
-        together.
-        """
-        # Run numbered files in order so later changes can build on earlier ones.
-        files = sorted(MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql"))
-        if self.migration_path is not None:
-            # A caller can supply one SQL file in place of the usual list.
-            files = [self.migration_path]
-        # Create the history table first so a fresh database has somewhere to
-        # record its completed migrations.
+    def initialize_schema(self) -> None:
+        """Create the investigation tables and indexes in one transaction."""
         with self._connect() as conn:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version TEXT PRIMARY KEY,
-                    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                )"""
-            )
-        for path in files:
-            # Give each migration its own transaction.
-            with self._connect() as conn:
-                # Wait for any API or worker holding the shared migration lock.
-                # PostgreSQL releases this lock when the transaction ends.
-                conn.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK_ID,))
-                # Check after taking the lock in case another process applied
-                # this file while we were waiting. SELECT 1 checks for a row.
-                applied = conn.execute(
-                    "SELECT 1 FROM schema_migrations WHERE version=%s", (path.name,)
-                ).fetchone()
-                if applied:
-                    continue
-                # Execute the SQL file, then record its name only if it succeeds.
-                conn.execute(path.read_text(encoding="utf-8"))
-                conn.execute(
-                    "INSERT INTO schema_migrations(version) VALUES (%s)",
-                    (path.name,),
-                )
+            conn.execute(SCHEMA_PATH.read_text(encoding="utf-8"))
 
     def accept(
         self,
@@ -130,7 +100,7 @@ class InvestigationStore:
             created = row is not None
             if created:
                 self._insert_job_event(
-                    conn, run_id, "queued", "queued", "Request saved"
+                    conn, run_id, InvestigationStatus.QUEUED, "queued", "Request saved"
                 )
                 conn.execute("SELECT pg_notify('opspilot_jobs', %s)", (str(run_id),))
             else:
@@ -178,7 +148,7 @@ class InvestigationStore:
         self,
         conn,
         run_id: UUID,
-        status: str,
+        status: InvestigationStatus,
         event_type: str,
         message: str,
         *,
@@ -188,8 +158,8 @@ class InvestigationStore:
     ) -> None:
         conn.execute(
             """INSERT INTO investigation_jobs(investigation_id,status,max_attempts)
-            VALUES (%s,'ready',%s)""",
-            (run_id, self.settings.max_attempts),
+            VALUES (%s,%s,%s)""",
+            (run_id, JobState.READY.value, self.settings.max_attempts),
         )
         self._append_event(
             conn, run_id, status, event_type, message, stage, attempt, metadata
@@ -199,7 +169,7 @@ class InvestigationStore:
     def _append_event(
         conn,
         run_id: UUID | str,
-        status: str,
+        status: InvestigationStatus,
         event_type: str,
         message: str,
         stage: str | None = None,
@@ -212,9 +182,9 @@ class InvestigationStore:
             VALUES (%s,%s,%s,%s,%s,%s,%s)""",
             (
                 run_id,
-                status,
+                status.value,
                 event_type,
-                stage,
+                str(stage) if stage is not None else None,
                 message[:500],
                 attempt,
                 Jsonb(metadata or {}),
@@ -266,9 +236,44 @@ class InvestigationStore:
                 result[key] = str(value)
         return result
 
+    """
+    Task It Does:
+        1. get list of jobs that are requested for cancellation
+        2. Mark them as "cancelled" in investigation_jobs
+        3. Mark them as "cancelled" in investigation_runs
+        4. Add its event in run_events
+
+        5. get list of jobs that are running, and lease_time is expired and can not be
+        retry (exceeded max attempt)
+        6. mark them as "dead_letter" in investigation_jobs
+        7. mark them as "failed" in investigation_runs
+        8. Add its event in run_events.
+
+        9. get a single job:
+            that is in "ready" or "retryable" state and can be available now or
+            this is in "running" state and lease_time is over and attempt is remaining
+            (May be Another worker crashed)
+        10. update investigation_jobs that we have picked this id.
+        11. update investigation_runs status as "running"
+        12. add event.
+        13. return row from investigation_runs with updated information.
+    """
+
     def claim_next(self, worker_id: str, lease_seconds: int = 90) -> dict | None:
         """Claim one eligible or expired job and return its fencing token."""
         with self._connect(row_factory=dict_row) as conn:
+            """
+            FOR UPDATE SKIP LOCKED is a clause you add to a SELECT.
+            It's the standard way to let many workers pull jobs from one table without
+            grabbing the same job.
+
+            FOR UPDATE: lock the rows I select, so nobody else can change or claim them
+            until my transaction ends.
+            SKIP LOCKED: if a row is already locked by someone else, don't wait for it.
+            Just skip it and move to the next row.
+
+            """
+
             cancelled = conn.execute(
                 """WITH expired AS (
                     SELECT investigation_id FROM investigation_jobs
@@ -288,10 +293,10 @@ class InvestigationStore:
                 self._append_event(
                     conn,
                     item["investigation_id"],
-                    "cancelled",
+                    InvestigationStatus.CANCELLED,
                     "cancelled",
                     "Cancelled worker lease expired.",
-                    "cancel",
+                    ProgressStage.CANCEL,
                     item["attempt"],
                 )
             exhausted = conn.execute(
@@ -329,10 +334,10 @@ class InvestigationStore:
                 self._append_event(
                     conn,
                     item["investigation_id"],
-                    "failed",
+                    InvestigationStatus.FAILED,
                     "failed",
                     "Worker lease expired after the final attempt.",
-                    "worker",
+                    ProgressStage.WORKER,
                     item["attempt"],
                     {"error_code": "lease_expired"},
                 )
@@ -349,13 +354,13 @@ class InvestigationStore:
             ).fetchone()
             if not job:
                 return None
-            run = conn.execute(
+            claimed_investigation = conn.execute(
                 "SELECT * FROM investigation_runs WHERE id=%s FOR UPDATE",
                 (job["investigation_id"],),
             ).fetchone()
             token = uuid4()
             attempt = job["attempt"] + 1
-            recovered = job["status"] == "running"
+            recovered = job["status"] == JobState.RUNNING
             conn.execute(
                 """UPDATE investigation_jobs SET status='running', attempt=%s,
                     claimed_at=now(), heartbeat_at=now(),
@@ -371,15 +376,15 @@ class InvestigationStore:
             self._append_event(
                 conn,
                 job["investigation_id"],
-                "running",
+                InvestigationStatus.RUNNING,
                 "recovered" if recovered else "claimed",
                 "A worker resumed this investigation."
                 if recovered
                 else "A worker started this investigation.",
-                "claim",
+                ProgressStage.CLAIM,
                 attempt,
             )
-            run.update(
+            claimed_investigation.update(
                 {
                     "claim_token": token,
                     "attempt": attempt,
@@ -388,7 +393,7 @@ class InvestigationStore:
                     "model_calls": job["model_calls"],
                 }
             )
-            return run
+            return claimed_investigation
 
     def ready_queue_snapshot(self) -> tuple[int, float]:
         """Return the eligible job count and longest eligible wait in seconds."""
@@ -402,7 +407,14 @@ class InvestigationStore:
             return depth, float(oldest)
 
     def seconds_until_work(self, fallback_seconds: int = 60) -> float:
-        """Bound idle waits by the next persisted retry or lease deadline."""
+        """Tell an idle worker how many seconds to wait before scanning again.
+
+        After a scan finds no job to claim, the worker calls this method to find
+        the earliest time a waiting job becomes eligible or an active lease
+        expires. Use the fallback when there is no deadline and cap the wait at
+        that fallback. The worker can wake sooner if PostgreSQL sends a job
+        notification.
+        """
         with self._connect() as conn:
             row = conn.execute(
                 """SELECT EXTRACT(EPOCH FROM (MIN(wake_at) - now()))
@@ -419,6 +431,11 @@ class InvestigationStore:
             return max(0.05, min(float(fallback_seconds), float(row[0])))
 
     def heartbeat(self, run_id: UUID | str, token: UUID, lease_seconds: int) -> bool:
+        """Renew the lease for the worker's current claim on a job.
+
+        Return True if the token matched and the active lease was renewed.
+        Return False if no eligible row matched, such as after a lease expires.
+        """
         with self._connect() as conn:
             row = conn.execute(
                 """UPDATE investigation_jobs
@@ -443,6 +460,16 @@ class InvestigationStore:
             return row is None or row[0]
 
     def cancel_claim(self, run_id: UUID | str, token: UUID) -> bool:
+        """Finish a requested cancellation at a safe point in the worker.
+
+        The worker calls this when process_one() catches JobCancelled after a
+        cancellation request or claim loss. The update requires a pending
+        cancellation, the current claim token, and an unexpired lease.
+
+        Return True after marking the job and run cancelled, clearing the
+        claim, and adding a cancellation event. Return False if no job meets
+        the update conditions.
+        """
         with self._connect() as conn:
             row = conn.execute(
                 """UPDATE investigation_jobs SET status='cancelled',finished_at=now(),
@@ -463,13 +490,17 @@ class InvestigationStore:
             self._append_event(
                 conn,
                 run_id,
-                "cancelled",
+                InvestigationStatus.CANCELLED,
                 "cancelled",
                 "Investigation cancelled at a safe processing point.",
-                "cancel",
+                ProgressStage.CANCEL,
                 row[0],
             )
             return True
+
+    """
+    If current job is valid, add its event.
+    """
 
     def record_progress(
         self, run_id: UUID | str, token: UUID, stage: str, message: str
@@ -484,33 +515,59 @@ class InvestigationStore:
             if not valid:
                 return False
             self._append_event(
-                conn, run_id, "running", "stage", message, stage, valid[0]
+                conn,
+                run_id,
+                InvestigationStatus.RUNNING,
+                "stage",
+                message,
+                stage,
+                valid[0],
             )
             return True
 
     def reserve_call(
-        self, run_id: UUID | str, token: UUID, kind: str
+        self, run_id: UUID | str, token: UUID, call_type: str
     ) -> tuple[float, int, int] | None:
-        """Commit a call slot before I/O, using the current claim and database clock."""
-        if kind not in {"tool", "model"}:
-            raise ValueError("Unknown call budget")
-        tool, model = int(kind == "tool"), int(kind == "model")
+        """Count one tool or model call before the worker sends it.
+
+        In one database update, check the worker's claim and the call limits,
+        then increment the matching counter. The first reservation sets a
+        deadline using the shared investigation timeout. Later reservations use it.
+
+        Return the seconds left and the updated tool and model counts.
+        Return None if the limit is exhausted while the claim is active.
+        Raise LostClaim if the worker can no longer act on this job.
+        """
+        if call_type not in {"tool", "model"}:
+            raise ValueError("Unknown call limit")
+        tool, model = int(call_type == "tool"), int(call_type == "model")
         with self._connect() as conn:
             row = conn.execute(
                 """UPDATE investigation_jobs
                    SET tool_calls=tool_calls+%s, model_calls=model_calls+%s,
                        planning_deadline=COALESCE(
-                           planning_deadline, statement_timestamp()+interval '180s')
+                           planning_deadline,
+                           statement_timestamp() + (%s * interval '1 second'))
                    WHERE investigation_id=%s AND status='running' AND claim_token=%s
                        AND lease_expires_at > statement_timestamp()
                        AND cancel_requested_at IS NULL
                        AND (planning_deadline IS NULL
                             OR planning_deadline > statement_timestamp())
-                       AND tool_calls+%s <= 12 AND model_calls+%s <= 3
+                       AND tool_calls+%s <= %s AND model_calls+%s <= %s
                    RETURNING EXTRACT(EPOCH FROM
                        planning_deadline-statement_timestamp()),
                        tool_calls, model_calls""",
-                (tool, model, run_id, token, tool, model),
+                (
+                    tool,
+                    model,
+                    INVESTIGATION_TIMEOUT_SECONDS,
+                    run_id,
+                    token,
+                    tool,
+                    MAX_MCP_CALLS_PER_INVESTIGATION,
+                    model,
+                    MAX_MODEL_CALLS_PER_INVESTIGATION,
+                ),
             ).fetchone()
             if row is not None:
                 return float(row[0]), row[1], row[2]
@@ -533,6 +590,15 @@ class InvestigationStore:
         output_tokens: int,
         cost: Decimal | None,
     ) -> None:
+        """Add one model response's token counts to the job's usage totals.
+
+        The worker's model callback calls this when a response reports token
+        counts. If pricing is configured, it also passes the estimated cost.
+        A missing cost still counts as a usage response.
+
+        Update the totals only while the worker holds the current, unexpired
+        claim. model_usage() reads these totals for the report.
+        """
         with self._connect() as conn:
             conn.execute(
                 """UPDATE investigation_jobs
@@ -574,17 +640,34 @@ class InvestigationStore:
     def complete(
         self, run_id: UUID | str, token: UUID, report: dict, evidence: list[dict]
     ) -> bool:
-        """Atomically publish the report only if this worker still owns the job."""
-        with self._connect() as conn:
+        """Save the report and evidence after the worker validates the report.
+
+        Lock the job row and check the worker's claim. If cancellation is
+        pending, mark the job and run cancelled, add a cancellation event,
+        and return False.
+
+        With a current, unexpired claim on a running job, save the evidence
+        and report, mark the job and run completed, clear the claim, and add
+        a completion event in one transaction. Return True on this path.
+        Raise LostClaim if the worker's claim fails the required checks.
+        """
+        with self._connect(row_factory=dict_row) as conn:
             job = conn.execute(
                 """SELECT status,claim_token,lease_expires_at,
                     cancel_requested_at,attempt
                 FROM investigation_jobs WHERE investigation_id=%s FOR UPDATE""",
                 (run_id,),
             ).fetchone()
-            if not job or job[1] != token or job[2] is None:
+            if (
+                not job
+                or job["claim_token"] != token
+                or job["lease_expires_at"] is None
+            ):
                 raise LostClaim
-            if job[3] is not None or job[0] == "cancel_requested":
+            if (
+                job["cancel_requested_at"] is not None
+                or job["status"] == JobState.CANCEL_REQUESTED
+            ):
                 conn.execute(
                     """UPDATE investigation_jobs
                     SET status='cancelled',finished_at=now(),
@@ -599,11 +682,11 @@ class InvestigationStore:
                 self._append_event(
                     conn,
                     run_id,
-                    "cancelled",
+                    InvestigationStatus.CANCELLED,
                     "cancelled",
                     "Investigation cancelled before report publication.",
-                    "cancel",
-                    job[4],
+                    ProgressStage.CANCEL,
+                    job["attempt"],
                 )
                 return False
             valid = conn.execute(
@@ -616,7 +699,7 @@ class InvestigationStore:
             for record in evidence:
                 conn.execute(
                     """INSERT INTO run_evidence
-                    (investigation_id,evidence_id,source,service,intent,window_start,
+                    (investigation_id,evidence_id,source,service,operation_name,window_start,
                      window_end,collected_at,payload)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (investigation_id,evidence_id) DO UPDATE
@@ -626,7 +709,7 @@ class InvestigationStore:
                         record["id"],
                         record["source"],
                         record["service"],
-                        record["intent"],
+                        record.get("operation_name") or record["metric_name"],
                         record["window_start"],
                         record["window_end"],
                         record["collected_at"],
@@ -648,11 +731,11 @@ class InvestigationStore:
             self._append_event(
                 conn,
                 run_id,
-                "completed",
+                InvestigationStatus.COMPLETED,
                 "completed",
                 "Investigation report is ready.",
-                "report",
-                job[4],
+                ProgressStage.REPORT,
+                job["attempt"],
             )
             return True
 
@@ -681,7 +764,7 @@ class InvestigationStore:
             if not job or not valid_claim:
                 raise LostClaim
             if job["cancel_requested_at"] is not None:
-                state = "cancelled"
+                state = InvestigationStatus.CANCELLED
                 conn.execute(
                     """UPDATE investigation_jobs
                     SET status='cancelled',finished_at=now(),
@@ -697,12 +780,12 @@ class InvestigationStore:
                     conn,
                     run_id,
                     state,
-                    state,
+                    state.value,
                     "Investigation cancelled.",
-                    "cancel",
+                    ProgressStage.CANCEL,
                     job["attempt"],
                 )
-                return state
+                return state.value
             if retryable and job["attempt"] < job["max_attempts"]:
                 base = min(
                     self.settings.retry_max_seconds,
@@ -728,22 +811,22 @@ class InvestigationStore:
                 self._append_event(
                     conn,
                     run_id,
-                    "retrying",
+                    InvestigationStatus.RETRYING,
                     "retry_scheduled",
                     reason,
-                    "retry_wait",
+                    ProgressStage.RETRY_WAIT,
                     job["attempt"],
                     {"error_code": error_code, "delay_seconds": round(delay, 2)},
                 )
                 conn.execute("SELECT pg_notify('opspilot_jobs', %s)", (str(run_id),))
-                return "retrying"
-            state = "dead_letter"
+                return InvestigationStatus.RETRYING.value
+            state = JobState.DEAD_LETTER
             conn.execute(
                 """UPDATE investigation_jobs SET status=%s,finished_at=now(),
                     last_error_code=%s,last_error_summary=%s,
                     claim_token=NULL,claimed_by=NULL,lease_expires_at=NULL,heartbeat_at=NULL
                 WHERE investigation_id=%s""",
-                (state, error_code[:100], reason[:500], run_id),
+                (state.value, error_code[:100], reason[:500], run_id),
             )
             conn.execute(
                 "UPDATE investigation_runs SET status='failed',report=%s WHERE id=%s",
@@ -761,16 +844,26 @@ class InvestigationStore:
             self._append_event(
                 conn,
                 run_id,
-                "failed",
+                InvestigationStatus.FAILED,
                 "failed",
                 reason,
-                "worker",
+                ProgressStage.WORKER,
                 job["attempt"],
                 {"error_code": error_code},
             )
-            return state
+            return state.value
 
     def request_cancel(self, run_id: str, requester: str) -> dict | None:
+        """Handle a user's request to cancel their investigation.
+
+        Return None if the run is missing or belongs to another requester.
+        Lock the job and run before checking the job's status. Cancel waiting
+        jobs immediately. Mark active jobs cancel_requested so the worker can
+        stop at a safe point. For a finished job, return the saved run.
+
+        Record any cancellation update in the event history and return the
+        run with its new status for the API response.
+        """
         with self._connect(row_factory=dict_row) as conn:
             identity = conn.execute(
                 "SELECT requester FROM investigation_runs WHERE id=%s", (run_id,)
@@ -781,12 +874,16 @@ class InvestigationStore:
                 "SELECT * FROM investigation_jobs WHERE investigation_id=%s FOR UPDATE",
                 (run_id,),
             ).fetchone()
-            run = conn.execute(
+            investigation = conn.execute(
                 "SELECT * FROM investigation_runs WHERE id=%s FOR UPDATE", (run_id,)
             ).fetchone()
-            if job["status"] in ("completed", "dead_letter", "cancelled"):
-                return self._public(run)
-            if job["status"] in ("ready", "retryable"):
+            if job["status"] in (
+                JobState.COMPLETED,
+                JobState.DEAD_LETTER,
+                JobState.CANCELLED,
+            ):
+                return self._public(investigation)
+            if job["status"] in (JobState.READY, JobState.RETRYABLE):
                 conn.execute(
                     """UPDATE investigation_jobs
                     SET status='cancelled',finished_at=now()
@@ -797,7 +894,7 @@ class InvestigationStore:
                     "UPDATE investigation_runs SET status='cancelled' WHERE id=%s",
                     (run_id,),
                 )
-                status = "cancelled"
+                status = InvestigationStatus.CANCELLED
             else:
                 conn.execute(
                     """UPDATE investigation_jobs SET status='cancel_requested',
@@ -809,19 +906,19 @@ class InvestigationStore:
                     cancel_requested_at=now() WHERE id=%s""",
                     (run_id,),
                 )
-                status = "cancel_requested"
+                status = InvestigationStatus.CANCEL_REQUESTED
             self._append_event(
                 conn,
                 run_id,
                 status,
-                status,
+                status.value,
                 "Cancellation requested."
-                if status == "cancel_requested"
+                if status == InvestigationStatus.CANCEL_REQUESTED
                 else "Investigation cancelled.",
-                "cancel",
+                ProgressStage.CANCEL,
                 job["attempt"],
             )
-            return self._public(run) | {"status": status}
+            return self._public(investigation) | {"status": status.value}
 
     def create_revision(
         self,
@@ -832,8 +929,14 @@ class InvestigationStore:
     ) -> tuple[dict, bool]:
         """Queue a new investigation for the same question with a new time window.
 
+        The chat's "Create linked investigation" button sends a POST to
+        /v1/investigations/{investigation_id}/revisions. The API's
+        revise_window() handler validates the selected times, builds the
+        incident and baseline windows, and calls this method to save them.
+
         Verify that the requester owns the parent run. Give the new run its own ID
-        and link it to the parent and the first run in the chain.
+        and link it to the parent and the first run in the chain. Lock the first
+        run's job so concurrent requests take turns assigning revision numbers.
 
         Cancel earlier jobs in the chain that are waiting. Ask running jobs to
         stop. Save the new run, its job, and the cancellation changes together,
@@ -942,15 +1045,15 @@ class InvestigationStore:
             self._insert_job_event(
                 conn,
                 new_id,
-                "queued",
+                InvestigationStatus.QUEUED,
                 "queued",
                 f"Window revision {revision} queued.",
                 metadata={"parent_investigation_id": parent_id, "revision": revision},
             )
             for active_job in active_jobs:
                 active_id = active_job["investigation_id"]
-                if active_job["status"] in ("ready", "retryable"):
-                    status = "cancelled"
+                if active_job["status"] in (JobState.READY, JobState.RETRYABLE):
+                    status = InvestigationStatus.CANCELLED
                     conn.execute(
                         """UPDATE investigation_jobs
                         SET status='cancelled',finished_at=now()
@@ -962,7 +1065,7 @@ class InvestigationStore:
                         (active_id,),
                     )
                 else:
-                    status = "cancel_requested"
+                    status = InvestigationStatus.CANCEL_REQUESTED
                     conn.execute(
                         """UPDATE investigation_jobs SET status='cancel_requested',
                             cancel_requested_at=now() WHERE investigation_id=%s""",
@@ -977,9 +1080,9 @@ class InvestigationStore:
                     conn,
                     active_id,
                     status,
-                    status,
+                    status.value,
                     "Superseded by a newer time-window revision.",
-                    "cancel",
+                    ProgressStage.CANCEL,
                     active_job["attempt"],
                     {"replacement_investigation_id": str(new_id)},
                 )

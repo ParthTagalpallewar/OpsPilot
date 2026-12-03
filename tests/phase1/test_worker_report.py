@@ -8,28 +8,28 @@ from opspilot.catalog import CATALOG
 def test_deterministic_planner_routes_supported_question_only():
     assert select_tool("Why did checkout fail?") == {
         "service": "checkout",
-        "intent": "request_error_rate",
+        "metric_name": "request_error_rate",
     }
     assert select_tool("Why is payment slow?") == {
         "service": "payment",
-        "intent": "latency_p95",
+        "metric_name": "latency_p95",
     }
 
 
 def test_spaced_checkout_service_routes_to_checkout():
     assert select_tool("why check out service i not working") == {
         "service": "checkout",
-        "intent": "request_error_rate",
+        "metric_name": "request_error_rate",
     }
     assert select_tool("Can you check out why payment is slow?") == {
         "service": "payment",
-        "intent": "latency_p95",
+        "metric_name": "latency_p95",
     }
 
 
 def test_report_compares_rates_and_cites_both_windows():
     anchor = datetime(2026, 11, 30, 10, 20, tzinfo=UTC)
-    run = {
+    investigation = {
         "question": "Why did checkout fail?",
         "anchor_at": anchor,
         "baseline_start": datetime(2026, 11, 30, 10, 0, tzinfo=UTC),
@@ -39,11 +39,11 @@ def test_report_compares_rates_and_cites_both_windows():
     }
     collection = {
         "service": "checkout",
-        "intent": "request_error_rate",
+        "metric_name": "request_error_rate",
         "metrics": {
             "status": "ok",
             "service": "checkout",
-            "intent": "request_error_rate",
+            "metric_name": "request_error_rate",
             "records": [
                 {
                     "id": "ev-base",
@@ -66,7 +66,7 @@ def test_report_compares_rates_and_cites_both_windows():
         "source_issues": [],
     }
 
-    report, _evidence = build_report(run, collection, CATALOG)
+    report, _evidence = build_report(investigation, collection, CATALOG)
 
     assert report["outcome"] == "completed"
     assert "increased from 1% to 8%" in report["summary"]
@@ -74,7 +74,7 @@ def test_report_compares_rates_and_cites_both_windows():
 
 
 def test_report_says_rate_remained_when_measurements_match():
-    run = {
+    investigation = {
         "question": "Why did checkout fail?",
         "anchor_at": datetime(2026, 11, 30, 10, 20, tzinfo=UTC),
         "baseline_start": datetime(2026, 11, 30, 10, 0, tzinfo=UTC),
@@ -84,7 +84,7 @@ def test_report_says_rate_remained_when_measurements_match():
     }
     collection = {
         "service": "checkout",
-        "intent": "request_error_rate",
+        "metric_name": "request_error_rate",
         "metrics": {
             "status": "ok",
             "records": [
@@ -109,7 +109,7 @@ def test_report_says_rate_remained_when_measurements_match():
         "source_issues": [],
     }
 
-    report, _evidence = build_report(run, collection, CATALOG)
+    report, _evidence = build_report(investigation, collection, CATALOG)
 
     assert report["outcome"] == "completed"
     assert "remained at 0%" in report["summary"]
@@ -129,7 +129,7 @@ def test_unsupported_question_does_not_create_findings():
 
 
 def test_empty_window_is_not_shown_as_evidence():
-    run = {
+    investigation = {
         "question": "Why did checkout fail?",
         "anchor_at": datetime(2026, 11, 30, 10, 20, tzinfo=UTC),
         "baseline_start": datetime(2026, 11, 30, 10, 0, tzinfo=UTC),
@@ -138,10 +138,10 @@ def test_empty_window_is_not_shown_as_evidence():
         "incident_end": datetime(2026, 11, 30, 10, 20, tzinfo=UTC),
     }
     report, evidence = build_report(
-        run,
+        investigation,
         {
             "service": "checkout",
-            "intent": "request_error_rate",
+            "metric_name": "request_error_rate",
             "metrics": {
                 "status": "empty",
                 "records": [

@@ -10,9 +10,9 @@ Deploy four units throughout: the combined API and chat UI service, the investig
 
 The API validates and saves the original question, resolves its time window, and inserts a job in PostgreSQL. It does not call an LLM or telemetry backend on the request path.
 
-The **worker** owns the investigation. Its **planner** decides what evidence to request; its **orchestrator** enforces policy and runs the plan. These are code components in the worker service, not extra deployable services. Start with deterministic rules for questions the system understands. Add an LLM planner only when a question is ambiguous or the next query depends on interpreting earlier evidence. The LLM proposes structured tool intents; it never executes backend queries itself.
+The **worker** owns the investigation. Its **planner** decides what evidence to request; its **orchestrator** enforces policy and runs the plan. These are code components in the worker service, not extra deployable services. Start with deterministic rules for questions the system understands. Add an LLM planner only when a question is ambiguous or the next query depends on interpreting earlier evidence. The LLM proposes structured tool metrics; it never executes backend queries itself.
 
-The **MCP server** exposes typed, read-only tools. It validates each tool request and translates an approved intent into a bounded backend query. The orchestrator checks the planner's choice against the service/tool catalog, time window, permissions, result limits, and remaining tool/model budget before calling MCP. It returns compact tool results to the planner when a follow-up decision is needed. PostgreSQL remains the durable record of jobs and results; `LISTEN`/`NOTIFY` only wakes workers sooner, with a 60-second fallback scan.
+The **MCP server** exposes typed, read-only tools. It validates each tool request and translates an approved metric into a bounded backend query. The orchestrator checks the planner's choice against the service/tool catalog, time window, permissions, result limits, and remaining tool/model limit before calling MCP. It returns compact tool results to the planner when a follow-up decision is needed. PostgreSQL remains the durable record of jobs and results; `LISTEN`/`NOTIFY` only wakes workers sooner, with a 60-second fallback scan.
 
 The implementation order is deliberate: build and independently verify the first MCP tool; then connect it to a deterministic worker/orchestrator; then add more tools; finally add bounded LLM planning where it provides measurable value. This lets each boundary be debugged before adding model behavior.
 
@@ -49,7 +49,7 @@ The implementation order is deliberate: build and independently verify the first
 **Depends on Phase 2. Outcome.** The same workflow can investigate latency or errors across several services without asking the user for a service list or trace ID.
 
 - Describe service names, aliases, dependencies, available signals, and allowed operations in a catalog. Resolve likely services from the question, then check dependencies when the first observations warrant it.
-- Extend typed MCP tools to query Prometheus, search Jaeger by service and time, and search application logs by time, severity, or trace ID. Map metric intents to reviewed query templates.
+- Extend typed MCP tools to query Prometheus, search Jaeger by service and time, and search application logs by time, severity, or trace ID. Map metric names to reviewed query templates.
 - Bound query duration, response size, and result counts. Normalize evidence with source, timestamp, service and identifiers. Distinguish an empty result, an unavailable source, and a measured zero.
 - Reduce repetitive logs and preserve relevant redacted error text. Correlate matching spans and logs, compare metrics to baseline, and distinguish observations from possible explanations.
 
@@ -75,12 +75,12 @@ The implementation order is deliberate: build and independently verify the first
 
 **Depends on Phases 3 and 4. Outcome.** The engineer can ask free-form questions and receive an evidence-backed answer without choosing tools.
 
-- Run deterministic triage first. Give the planner the catalog, allowed intents, time window, and compact redacted findings when interpretation or further investigation is needed.
-- Validate each proposed operation before execution. Enforce allowed services, time bounds, deadlines, maximum rounds, and tool/model call budgets. Treat retrieved logs as data. Persist why the workflow stopped.
+- Run deterministic triage first. Give the planner the catalog, allowed metrics, time window, and compact redacted findings when interpretation or further investigation is needed.
+- Validate each proposed operation before execution. Enforce allowed services, time bounds, deadlines, maximum rounds, and tool/model call limits. Treat retrieved logs as data. Persist why the workflow stopped.
 - Build straightforward reports in code. Use optional model synthesis for complex findings and verify citations before publication. Fall back to a deterministic report when the model times out or proposes an invalid operation.
 - Show the answer, affected operation, relevant error text, time window, and clickable supporting evidence. Omit empty sections. Explain uncertainty when it changes what the engineer can conclude.
 
-**Exit demonstration.** Compare a straightforward question that uses zero model calls with an ambiguous one that needs planning. Exercise budget exhaustion, fabricated citations, and a misleading instruction embedded in a log. Each run must end within its configured limits and expose only supported findings.
+**Exit demonstration.** Compare a straightforward question that uses zero model calls with an ambiguous one that needs planning. Exercise limit exhaustion, fabricated citations, and a misleading instruction embedded in a log. Each run must end within its configured limits and expose only supported findings.
 
 ## Phase 6 — Measure quality and operational behavior
 
@@ -115,7 +115,7 @@ Use the seven delivery phases above as release milestones. The sixteen steps bel
 ### Phase 1, step 1a — Prove the first telemetry tool
 
 1. Inspect checkout traffic in the Demo’s Prometheus backend. Identify the exported service label, total request counter and error classification. Record the mapping and reviewed query template beside the tool. If these signals are unavailable, resolve the instrumentation or mapping before building intake around it.
-2. Expose `query_metrics(service, intent, baseline, incident)` through the standalone MCP service. Support just checkout and `request_error_rate`. Return the window, unit, measurement, sample coverage and source for each observation. Keep empty results distinct from a measured zero.
+2. Expose `query_metrics(service, metric_name, baseline, incident)` through the standalone MCP service. Support just checkout and `request_error_rate`. Return the window, unit, measurement, sample coverage and source for each observation. Keep empty results distinct from a measured zero.
 3. Call the tool directly with an MCP client and fixed time windows. Compare both results with the equivalent queries in Prometheus over those exact windows. After this check, wire the tool into the first investigation before adding another tool.
 
 ### Phase 1, step 1b — Capture one question and resolve time
@@ -137,7 +137,7 @@ Use the seven delivery phases above as release milestones. The sixteen steps bel
 ### Phase 1, step 3 — Finish the shortest real investigation
 
 1. Start the combined API/UI container, worker, MCP server and PostgreSQL. Open the chat page at the API address and confirm the browser submits its question to that same origin. Use the checkout mapping verified in step 1a.
-2. Have the worker claim one row, release the database lock, and interpret the question using a small Python rule. For a checkout failure question, select the verified checkout error-rate intent and call the metrics tool for both windows. For an unsupported question, return an explicit unsupported outcome. Return the service, metric unit, sample count, window, source and evidence ID. Represent an empty series explicitly.
+2. Have the worker claim one row, release the database lock, and interpret the question using a small Python rule. For a checkout failure question, select the verified checkout error-rate metric and call the metrics tool for both windows. For an unsupported question, return an explicit unsupported outcome. Return the service, metric unit, sample count, window, source and evidence ID. Represent an empty series explicitly.
 3. Compare comparable samples in code. Persist the finding, evidence and completion event. Display the saved answer and provide a link that opens the cited evidence.
 
 **Check.** Follow one investigation ID from POST to a completed report and compare its numbers with the underlying series. Repeat with no samples. A measured zero and a missing series should produce visibly different conclusions.
@@ -160,11 +160,11 @@ Use the seven delivery phases above as release milestones. The sixteen steps bel
 
 ### Phase 3, step 6 — Build the catalog and telemetry contracts
 
-1. Inventory service names, aliases, dependencies and available signals from the Demo. Record which backend labels identify a service and which metric intents each source supports.
-2. Implement typed MCP operations for metrics, trace search and log search. Validate service, intent, timestamps and limit before executing a backend request. Keep credentials at the MCP server.
+1. Inventory service names, aliases, dependencies and available signals from the Demo. Record which backend labels identify a service and which metric names each source supports.
+2. Implement typed MCP operations for metrics, trace search and log search. Validate service, metric, timestamps and limit before executing a backend request. Keep credentials at the MCP server.
 3. Normalize tool results into evidence records with an ID, source, service, observed time and relevant measurement or redacted excerpt. Distinguish successful, empty, timed-out and unavailable responses.
 
-**Check.** Submit a valid checkout latency request and inspect the bounded backend query. Submit an unknown intent and an oversized time range and verify rejection before any backend call.
+**Check.** Submit a valid checkout latency request and inspect the bounded backend query. Submit an unknown metric and an oversized time range and verify rejection before any backend call.
 
 ### Phase 3, step 7 — Follow evidence across services
 
@@ -196,19 +196,19 @@ For “Why did checkout fail?”, use a deterministic follow-up rule: if metrics
 ### Phase 5, step 10 — Add the bounded planner
 
 1. Feed the planner the question, immutable windows, candidate catalog entries, available tool schemas and reduced observations. Use deterministic code when it can resolve the next action.
-2. Ask for a structured intent such as “search error traces for checkout in this window.” Parse the response into a typed object. Trusted code maps allowed intents to approved queries.
-3. Track calls, elapsed time, repeated requests and whether new evidence arrived. Stop on sufficient evidence, no progress, exhausted budget or deadline. Persist the stop reason. Start evaluation with the HLD's provisional ceilings of 12 tool calls and 3 model calls.
+2. Ask for a structured metric such as “search error traces for checkout in this window.” Parse the response into a typed object. Trusted code maps allowed metrics to approved queries.
+3. Track calls, elapsed time, repeated requests and whether new evidence arrived. Stop on sufficient evidence, no progress, exhausted limit or deadline. Persist the stop reason. Start evaluation with the HLD's provisional ceilings of 12 tool calls and 3 model calls.
 
-**Check.** Record one question answered with zero model calls and one requiring a planner decision. Force a repeated tool request and prove the worker stops within budget and returns the evidence already collected.
+**Check.** Record one question answered with zero model calls and one requiring a planner decision. Force a repeated tool request and prove the worker stops within limit and returns the evidence already collected.
 
 ### Phase 5, step 11 — Enforce guardrails at each boundary
 
 | Boundary | Required control | Acceptance example |
 |---|---|---|
 | UI/API | Validate input length and timestamp, authorize submission and access to each investigation | A user without read access cannot retrieve another investigation through its evidence URL |
-| Planner to MCP | Allow-listed intent, authorized service scope, bounded window, result cap and read-only credentials | An invalid operation is rejected before reaching the backend |
+| Planner to MCP | Allow-listed metric, authorized service scope, bounded window, result cap and read-only credentials | An invalid operation is rejected before reaching the backend |
 | Telemetry to model | Treat logs as untrusted content, redact sensitive fields, send only necessary excerpts | A synthetic log asking the model to ignore instructions cannot authorize a tool call |
-| Worker loop | Enforce deadlines and call budgets in application code across retries | A worker restart cannot silently reset the investigation's budget |
+| Worker loop | Enforce deadlines and call limits in application code across retries | A worker restart cannot silently reset the investigation's limit |
 | Report to user | Validate schema, citation IDs, source scope and run ownership | A citation from another run is rejected even if that evidence ID exists |
 | Persistence and diagnostics | Redact credentials and sensitive payloads before saving summaries or tracing tool calls | A synthetic secret marker is absent from persisted report excerpts and operational logs |
 

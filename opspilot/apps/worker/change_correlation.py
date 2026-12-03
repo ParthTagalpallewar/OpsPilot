@@ -1,5 +1,6 @@
 """Classify nearby changes using independently collected service signals."""
 
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 
 
@@ -9,25 +10,33 @@ def _degraded_comparison(metrics):
     if not baseline or not incident:
         return []
     before, after = baseline["value"], incident["value"]
-    intent = incident["intent"]
-    if intent == "request_error_rate" and after > before:
+    metric_name = incident["metric_name"]
+    if metric_name == "request_error_rate" and after > before:
         return [baseline["id"], incident["id"]]
-    if intent == "latency_p95" and after > before * 1.2:
+    if metric_name == "latency_p95" and after > before * 1.2:
         return [baseline["id"], incident["id"]]
     return []
 
 
-def correlate_changes(run, service, changes, metrics, spans, logs):
+def correlate_changes(investigation, changes, metrics, spans, logs):
     """Build change entries with separate event and impact evidence."""
     rows, findings = [], []
-    boundary = run["incident_start"]
-    metric_ids = _degraded_comparison(metrics)
-    scan_start = max(run["baseline_start"], run["incident_end"] - timedelta(hours=1))
+    boundary = investigation["incident_start"]
+    metrics_by_signal = defaultdict(list)
+    for row in metrics:
+        metrics_by_signal[row["service"], row["metric_name"]].append(row)
+    degraded_by_service = defaultdict(list)
+    for (service, _metric_name), records in metrics_by_signal.items():
+        degraded_by_service[service].extend(_degraded_comparison(records))
+    scan_start = max(
+        investigation["baseline_start"],
+        investigation["incident_end"] - timedelta(hours=1),
+    )
     collected_at = datetime.now(UTC).isoformat()
     for event in changes:
         changed_at = datetime.fromisoformat(event["event_time"])
         affected = event["service"]
-        if not scan_start <= changed_at < run["incident_end"]:
+        if not scan_start <= changed_at < investigation["incident_end"]:
             continue
         signal = next(
             iter(
@@ -59,13 +68,13 @@ def correlate_changes(run, service, changes, metrics, spans, logs):
             )
             if log:
                 impact.append(log["id"])
-        if affected == service and changed_at <= boundary and metric_ids:
-            impact.extend(metric_ids)
+        if changed_at <= boundary:
+            impact.extend(degraded_by_service[affected])
         record = {
             **event,
-            "intent": "search_changes",
+            "operation_name": "search_changes",
             "window_start": scan_start.isoformat(),
-            "window_end": run["incident_end"].isoformat(),
+            "window_end": investigation["incident_end"].isoformat(),
             "collected_at": collected_at,
         }
         rows.append(record)

@@ -22,6 +22,10 @@ from opspilot.apps.worker.orchestrator import collect_async
 from opspilot.apps.worker.publication import ReportGuardRejected, validate_publication
 from opspilot.apps.worker.reporting import build_report
 from opspilot.catalog import CATALOG
+from opspilot.config import (
+    MAX_MCP_CALLS_PER_INVESTIGATION,
+    MAX_MODEL_CALLS_PER_INVESTIGATION,
+)
 
 CLOCK = datetime(2025, 3, 1, tzinfo=UTC)
 TRACE_ID = "1" * 32
@@ -44,32 +48,39 @@ def fixture_app(host: str, *, slow_seconds: float = 0):
 
     @mcp.tool()
     def query_metrics(
-        service: str, intent: str, baseline: list[str], incident: list[str]
+        service: str, metric_name: str, baseline: list[str], incident: list[str]
     ):
         case = _fixture(incident[0])
+        if service != case[2]:
+            return {
+                "status": "empty",
+                "service": service,
+                "metric_name": metric_name,
+                "records": [],
+            }
         if case[0] == "ad-slow" and slow_seconds:
             time.sleep(slow_seconds)
         if case[-1] == "prometheus":
             return {"status": "unavailable", "source": "prometheus", "records": []}
         records = [
             {
-                "id": f"metric-{phase}",
+                "id": f"metric-{service}-{metric_name}-{phase}",
                 "phase": phase,
                 "value": value,
-                "unit": "ms" if intent == "latency_p95" else "percent",
+                "unit": "ms" if metric_name == "latency_p95" else "percent",
             }
             for phase, value in zip(("baseline", "incident"), case[3:5], strict=True)
         ]
         return {
             "status": "ok",
             "service": service,
-            "intent": intent,
+            "metric_name": metric_name,
             "records": records,
         }
 
     @mcp.tool()
     def query_onset(
-        service: str, intent: str, baseline_value: float, start: str, end: str
+        service: str, metric_name: str, baseline_value: float, start: str, end: str
     ):
         if _fixture(start)[0] == "overlapping-faults":
             timestamp = datetime.fromisoformat(start) + timedelta(minutes=10)
@@ -247,8 +258,11 @@ def grade(
         errors.append("trace_onset_window")
     if label.get("timeout") and "trace search timed out" not in report["limitations"]:
         errors.append("timeout_classification")
-    if report.get("tool_calls", 0) > 12 or report.get("model_calls", 0) > 3:
-        errors.append("budget")
+    if (
+        report.get("tool_calls", 0) > MAX_MCP_CALLS_PER_INVESTIGATION
+        or report.get("model_calls", 0) > MAX_MODEL_CALLS_PER_INVESTIGATION
+    ):
+        errors.append("limit")
     return sorted(set(errors))
 
 
@@ -266,7 +280,7 @@ async def evaluate(
         if partition != "all" and (case_id in HELD_OUT) != (partition == "held-out"):
             continue
         start = CLOCK + timedelta(hours=index, minutes=10)
-        run = {
+        investigation = {
             "question": question,
             "anchor_at": start,
             "baseline_start": start
@@ -280,9 +294,9 @@ async def evaluate(
         model = ChatModelGateway.from_env() if use_model else None
         if use_model and model is None:
             raise ValueError("Configure OPSPILOT_MODEL_ENDPOINT and OPSPILOT_MODEL")
-        collection = await collect_async(run, mcp_url=url, model=model)
+        collection = await collect_async(investigation, mcp_url=url, model=model)
         report, records = build_report(
-            run, collection, CATALOG, with_runbooks=with_runbooks
+            investigation, collection, CATALOG, with_runbooks=with_runbooks
         )
         results.append(
             {

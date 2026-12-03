@@ -273,10 +273,10 @@
             <details id="access" class="access">
               <summary><span class="dot" aria-hidden="true"></span> Access</summary>
               <div class="access-panel">
-                <label for="access-token">Access token</label>
+                <label for="access-token">Password</label>
                 <input id="access-token" type="password" autocomplete="off" />
-                <p class="muted" id="access-help" aria-live="polite">Enter your operator token to submit or open an investigation.</p>
-                <button class="secondary" type="button" id="apply-access">Apply token</button>
+                <p class="muted" id="access-help" aria-live="polite">Enter your password to submit or open an investigation.</p>
+                <button class="secondary" type="button" id="apply-access">Apply password</button>
               </div>
             </details>
             <button class="icon-button" id="theme" type="button" aria-label="Switch color theme"><span aria-hidden="true">◐</span></button>
@@ -506,7 +506,7 @@
               headers: { Accept: "text/event-stream", "Last-Event-ID": String(stream.cursor) },
             });
             if ([401, 403, 404].includes(response.status)) {
-              setMessage("Enter a token with access to this investigation.", true);
+              setMessage("Enter the investigation password.", true);
               return;
             }
             if (!response.ok || !response.body) throw new Error("Progress stream unavailable");
@@ -552,11 +552,11 @@
         }
       }
 
-      function windows(run, kind) {
-        const plural = run[kind];
+      function windows(investigation, kind) {
+        const plural = investigation[kind];
         if (plural) return plural;
         const prefix = kind === "baseline" ? "baseline" : "incident";
-        return [run[`${prefix}_start`], run[`${prefix}_end`]];
+        return [investigation[`${prefix}_start`], investigation[`${prefix}_end`]];
       }
 
       function addDetail(label, value) {
@@ -577,8 +577,8 @@
         return date.formatRange(new Date(start), new Date(end));
       }
 
-      function show(run) {
-        const needsClarification = run.report?.outcome === "unsupported";
+      function show(investigation) {
+        const needsClarification = investigation.report?.outcome === "unsupported";
         result.hidden = false;
         welcome.hidden = true;
         document.querySelector("#examples").hidden = !needsClarification;
@@ -586,45 +586,60 @@
           ? "Question needs clarification"
           : "Investigation report";
         document.querySelector("#clarification-help").hidden = !needsClarification;
-        editQuestionButton.hidden = !needsClarification || !run.question;
+        editQuestionButton.hidden = !needsClarification || !investigation.question;
         document.querySelector("#details-empty").hidden = true;
-        document.querySelector("#run-question").hidden = !run.question;
-        document.querySelector("#run-question-text").textContent = run.question || "";
+        document.querySelector("#run-question").hidden = !investigation.question;
+        document.querySelector("#run-question-text").textContent = investigation.question || "";
         document.querySelector("#details").replaceChildren();
         document.querySelector("#evidence").replaceChildren();
         const progress = document.querySelector("#progress");
-        const changedRun = shownRunId !== run.investigation_id;
-        const savedProgress = storedProgress(run.investigation_id);
+        const changedRun = shownRunId !== investigation.investigation_id;
+        const savedProgress = storedProgress(investigation.investigation_id);
         if (changedRun) {
           progress.replaceChildren();
           document.querySelector("#progress-empty").hidden = false;
           for (const event of savedProgress.rows) appendProgress(progress, event);
           revisionBox.open = false;
         }
-        shownRunId = run.investigation_id;
+        shownRunId = investigation.investigation_id;
         desiredRunId = shownRunId;
-        if (run.investigation_id) {
+        if (investigation.investigation_id) {
           history.replaceState(
             null,
             "",
-            `/chat?investigation_id=${encodeURIComponent(run.investigation_id)}`
+            `/chat?investigation_id=${encodeURIComponent(investigation.investigation_id)}`
           );
         }
-        setStatus(run.status, needsClarification ? "needs_clarification" : run.status);
-        if (run.revision !== undefined) addDetail("Revision", run.revision);
-        if (run.attempt !== undefined && run.max_attempts !== undefined) {
-          addDetail("Attempt", `${run.attempt} / ${run.max_attempts}`);
+        setStatus(investigation.status, needsClarification ? "needs_clarification" : investigation.status);
+        if (investigation.revision !== undefined) addDetail("Revision", investigation.revision);
+        if (investigation.attempt !== undefined && investigation.max_attempts !== undefined) {
+          addDetail("Attempt", `${investigation.attempt} / ${investigation.max_attempts}`);
         }
-        for (const revision of run.revisions || []) {
+        for (const revision of investigation.revisions || []) {
           const link = document.createElement("a");
           link.href = `/chat?investigation_id=${encodeURIComponent(revision.investigation_id)}`;
           link.textContent = `Open revision ${revision.revision} (${revision.status})`;
           link.className = "evidence";
           addDetail("Linked investigation", "").append(link);
         }
-        addDetail("Baseline", formatWindow(windows(run, "baseline")));
-        addDetail("Incident", formatWindow(windows(run, "incident")));
-        const usage = run.report?.model_usage;
+        addDetail("Baseline", formatWindow(windows(investigation, "baseline")));
+        addDetail("Incident", formatWindow(windows(investigation, "incident")));
+        const metricChecks = investigation.report?.metric_checks || [];
+        if (metricChecks.length) {
+          const metricLabels = {
+            request_error_rate: "error rate",
+            request_rate: "request rate",
+            latency_p95: "p95 latency",
+          };
+          const checkLabels = {
+            ok: "data found", empty: "no data", unavailable: "unavailable",
+            timed_out: "timed out", skipped: "not checked",
+          };
+          addDetail("Service metrics", metricChecks.map(({ service, metric_name: metricName, status }) =>
+            `${service} · ${metricLabels[metricName] || metricName} (${checkLabels[status] || status})`
+          ).join(", "));
+        }
+        const usage = investigation.report?.model_usage;
         if (usage?.reserved_calls) {
           addDetail("Model tokens reported", `${usage.input_tokens} input · ${usage.output_tokens} output`);
           if (usage.estimated_cost_usd !== null) {
@@ -632,49 +647,49 @@
               `USD ${usage.estimated_cost_usd}`);
           }
         }
-        const traceSearch = run.report?.trace_search;
+        const traceSearch = investigation.report?.trace_search;
         if (traceSearch?.first_sample_above_threshold) {
           addDetail("Focused trace search", formatWindow([traceSearch.start, traceSearch.end]));
         }
-        if (changedRun && run.incident_start && run.incident_end) {
+        if (changedRun && investigation.incident_start && investigation.incident_end) {
           const localInputValue = (value) => {
             const date = new Date(value);
             date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
             return date.toISOString().slice(0, 16);
           };
-          document.querySelector("#window-start").value = localInputValue(run.incident_start);
-          document.querySelector("#window-end").value = localInputValue(run.incident_end);
+          document.querySelector("#window-start").value = localInputValue(investigation.incident_start);
+          document.querySelector("#window-end").value = localInputValue(investigation.incident_end);
         }
-        if (run.anchor_source === "request_time") {
+        if (investigation.anchor_source === "request_time") {
           addDetail("Time choice", "Using the time the request was submitted.");
         }
 
         document.querySelector("#summary").textContent =
-          run.report?.summary || run.report?.message ||
-          (["queued", "running", "retrying", "cancel_requested"].includes(run.status)
-            ? run.status === "retrying"
-              ? `A temporary problem occurred. The worker will retry${run.available_at ? ` after ${run.available_at}` : ""}.`
-              : run.status === "cancel_requested"
+          investigation.report?.summary || investigation.report?.message ||
+          (["queued", "running", "retrying", "cancel_requested"].includes(investigation.status)
+            ? investigation.status === "retrying"
+              ? `A temporary problem occurred. The worker will retry${investigation.available_at ? ` after ${investigation.available_at}` : ""}.`
+              : investigation.status === "cancel_requested"
                 ? "Cancellation requested. The worker will stop at a safe point."
                 : "The worker is investigating…"
             : "No report is available.");
 
-        const terminal = terminalStatuses.has(run.status);
-        cancelButton.hidden = terminal || run.status === "cancel_requested";
+        const terminal = terminalStatuses.has(investigation.status);
+        cancelButton.hidden = terminal || investigation.status === "cancel_requested";
         revisionBox.hidden = needsClarification;
-        if (activeStream?.id !== run.investigation_id) {
+        if (activeStream?.id !== investigation.investigation_id) {
           activeStream?.controller.abort();
-          activeStream = { id: run.investigation_id, ...savedProgress, terminal, controller: new AbortController() };
+          activeStream = { id: investigation.investigation_id, ...savedProgress, terminal, controller: new AbortController() };
           followRun(activeStream, progress);
         } else {
           activeStream.terminal = terminal;
         }
         const evidencePanel = document.querySelector("#evidence");
-        const evidenceById = new Map((run.evidence || []).map((record) => [record.id, record]));
+        const evidenceById = new Map((investigation.evidence || []).map((record) => [record.id, record]));
         const evidenceLink = (record) => {
           const link = document.createElement("a");
           link.className = "evidence";
-          link.href = `/v1/investigations/${encodeURIComponent(run.investigation_id)}` +
+          link.href = `/v1/investigations/${encodeURIComponent(investigation.investigation_id)}` +
             `/evidence/${encodeURIComponent(record.id)}`;
           link.textContent = record.type === "runbook_excerpt"
             ? `Runbook · ${record.title} (v${record.runbook_version})`
@@ -683,7 +698,7 @@
             event.preventDefault();
             const response = await apiFetch(link.pathname);
             if (!response.ok) {
-              setMessage("Evidence unavailable. Check that your token has access.", true);
+              setMessage("Evidence unavailable. Check your password.", true);
               return;
             }
             document.querySelector("#evidence-content").textContent =
@@ -692,11 +707,11 @@
           });
           return link;
         };
-        const findings = run.report?.observations || [];
-        const hypotheses = run.report?.hypotheses || [];
-        const changes = run.report?.changes || [];
-        const checks = run.report?.suggested_checks || [];
-        const ranking = (run.report?.affected_services || []).map((entry) => ({
+        const findings = investigation.report?.observations || [];
+        const hypotheses = investigation.report?.hypotheses || [];
+        const changes = investigation.report?.changes || [];
+        const checks = investigation.report?.suggested_checks || [];
+        const ranking = (investigation.report?.affected_services || []).map((entry) => ({
           ...entry, statement: `${entry.rank}. ${entry.service}`,
         }));
         for (const [heading, entries] of [
@@ -725,7 +740,7 @@
           }
           evidencePanel.append(title, list);
         }
-        const limitations = run.report?.limitations || [];
+        const limitations = investigation.report?.limitations || [];
         const summary = document.querySelector("#summary");
         if (findings[0]?.statement && summary.textContent.startsWith(findings[0].statement)) {
           summary.textContent = "";
@@ -824,7 +839,7 @@
         if (!appliedToken) {
           access.open = true;
           accessToken.focus();
-          accessHelp.textContent = "Apply a valid token before starting an investigation.";
+          accessHelp.textContent = "Apply the correct password before starting an investigation.";
           return;
         }
         submit.disabled = true;
@@ -860,11 +875,11 @@
             if (response.status === 401) {
               appliedToken = "";
               access.dataset.filled = "false";
-              accessHelp.textContent = "This token is no longer valid. Enter a valid token and apply it.";
+              accessHelp.textContent = "This password is no longer valid. Enter the correct password and apply it.";
               access.open = true;
               accessToken.focus();
               accessToken.select();
-              throw new Error("Invalid access token. Enter your operator token, then click Investigate again.");
+              throw new Error("Invalid password. Enter your password, then click Investigate again.");
             }
             throw new Error(payload.detail || "Request failed.");
           }
@@ -886,17 +901,17 @@
 
       if (desiredRunId) {
         access.open = true;
-        setMessage("Enter your access token to load the saved investigation.");
+        setMessage("Enter your password to load the saved investigation.");
       }
       async function applyToken() {
         const token = accessToken.value.trim();
         access.open = true;
         if (!token) {
-          accessHelp.textContent = "Enter an access token.";
+          accessHelp.textContent = "Enter a password.";
           accessToken.focus();
           return;
         }
-        accessHelp.textContent = "Checking token…";
+        accessHelp.textContent = "Checking password…";
         try {
           const response = await fetch("/v1/access", {
             headers: { Authorization: "Bearer " + token },
@@ -905,8 +920,8 @@
           if (accessToken.value.trim() !== token) return;
           if (!response.ok) {
             throw new Error(response.status === 401
-              ? "Invalid token. Enter a valid token and click Apply token again."
-              : "Could not check the token. Try again.");
+              ? "Invalid password. Enter the correct password and click Apply password again."
+              : "Could not check the password. Try again.");
           }
         } catch (error) {
           if (accessToken.value.trim() !== token) return;

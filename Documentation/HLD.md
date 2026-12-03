@@ -56,7 +56,7 @@ flowchart TD
     O --> RESOLVE[Resolve candidate services<br/>deterministic; LLM if unclear]
     CAT --> RESOLVE
     RESOLVE --> TRIAGE[Deterministic triage<br/>golden signals + baselines]
-    TRIAGE --> PLAN[LLM planner<br/>validated drill-down intents]
+    TRIAGE --> PLAN[LLM planner<br/>validated follow-up checks]
     CAT --> PLAN
     PLAN --> O
     O --> MCP[Standalone MCP telemetry server<br/>typed, read-only tools]
@@ -140,7 +140,7 @@ It should contain at least:
 - Planner's structured plan and its version.
 - Current state-machine round and detected anomalies/candidate services.
 - Tool calls made, their status, and bounded summaries of their results.
-- Tool/LLM budget limits and consumption counters.
+- Tool/LLM limits and consumption counters.
 - Evidence references and provenance, such as source, query window, and collection time.
 - Report and any source limitations.
 - Retry/checkpoint information needed to resume safely.
@@ -199,7 +199,7 @@ Use the PostgreSQL jobs table in local development, staging, and production. Do 
 
 ### 5. Orchestrator and bounded planner loop
 
-Use an explicit, persisted state machine for the first version. It owns the workflow and tool-call policy, and makes every transition visible in investigation state. This is a good fit for a small bounded workflow and teaches the underlying orchestration concepts. LangGraph can be added later if graph checkpointing or complex branching earns its extra dependency; it is not required merely to label the project an agent.
+PostgreSQL persists job ownership, attempt counts, deadlines and call limits. Inside each attempt, a LangGraph workflow runs metric, trace, log and change collection. Its conditional edge uses the selected trace target to decide whether to search traces and logs. A replacement worker starts collection again after claiming the job.
 
 The orchestrator assembles a compact planning context from:
 
@@ -209,7 +209,7 @@ The orchestrator assembles a compact planning context from:
 - Any relevant information already learned during this investigation.
 - Limits and privacy rules for the tools.
 
-The planner LLM returns a structured plan, for example: candidate services, source/tool choices, metric intents, time ranges, and the question each query should answer. The plan is validated against the catalog and tool schemas before execution. The LLM cannot call arbitrary hosts or write arbitrary backend queries.
+The planner LLM returns a structured plan, for example: candidate services, source/tool choices, metric names, time ranges, and the question each query should answer. The plan is validated against the catalog and tool schemas before execution. The LLM cannot call arbitrary hosts or write arbitrary backend queries.
 
 Use a bounded loop rather than a one-shot plan:
 
@@ -217,7 +217,7 @@ Use a bounded loop rather than a one-shot plan:
 2. **Round 1 — LLM drill-down.** Give the planner the question, tool catalog, and reduced Round 0 findings. Ask it to choose only targeted follow-up queries that can distinguish plausible explanations.
 3. **Optional Round 2 — focused refinement.** Allow one more plan-and-query pass only when Round 1 returns a clear, answerable evidence gap. Otherwise stop and report.
 
-Where the question is too broad to identify candidate services, the planner may select them from the catalog before Round 0. Keep the plan structured and typed in either case. Tool calls can run in parallel when independent. The orchestrator tracks partial failures, retries only suitable calls, and stops when it has enough evidence or reaches the configured budget. Include a small rule-based planner as a fallback and as a baseline for evaluating whether the LLM planner adds value.
+Where the question is too broad to identify candidate services, the planner may select them from the catalog before Round 0. Keep the plan structured and typed in either case. Tool calls can run in parallel when independent. The orchestrator tracks partial failures, retries only suitable calls, and stops when it has enough evidence or reaches the configured limit. Include a small rule-based planner as a fallback and as a baseline for evaluating whether the LLM planner adds value.
 
 ### 6. Service-and-tool catalog
 
@@ -237,12 +237,12 @@ MCP provides a common interface for the orchestrator to call telemetry capabilit
 
 Example read-only tool contracts:
 
-- `query_metrics(service, metric_intent, start, end, step)`
+- `query_metrics(service, metric_name, start, end, step)`
 - `search_traces(service, operation/error hints, start, end, limit)`
 - `search_logs(service, text/level hints, start, end, limit)`
 - `find_changes(service or environment, start, end, limit)` — implemented as a filtered query over structured change logs, not a separate change-event backend.
 
-Package the telemetry tools as a standalone MCP server so other MCP clients can use them too. Tool inputs should be validated, time-bounded, result-limited, and read-only for the initial version. Define a closed enum of metric intents (for example, `error_rate`, `request_rate`, `latency_p95`, and `saturation`) and map each intent to a vetted PromQL template. The LLM selects an intent and arguments; it never writes raw PromQL. Apply the same typed/allow-listed pattern to trace and log query inputs. The server translates structured requests into backend query syntax and returns normalized results with source and time provenance.
+Package the telemetry tools as a standalone MCP server so other MCP clients can use them too. Tool inputs should be validated, time-bounded, result-limited, and read-only for the initial version. Define a closed enum of metric names (for example, `error_rate`, `request_rate`, `latency_p95`, and `saturation`) and map each metric to a vetted PromQL template. The LLM selects an metric and arguments; it never writes raw PromQL. Apply the same typed/allow-listed pattern to trace and log query inputs. The server translates structured requests into backend query syntax and returns normalized results with source and time provenance.
 
 Reuse the telemetry backends already shipped by the demo. In the described setup, that means Prometheus for metrics, Jaeger for traces, and the existing log backend (such as OpenSearch) for both application logs and flag/deployment change events. Use the same backend types and MCP adapters in Compose, staging, and production; only endpoint, credentials, and data vary by environment. Avoid adding a fourth backend just for changes. The design should not assume every service has every signal available.
 
@@ -290,11 +290,11 @@ Recommended LLM use:
 3. Make an optional final synthesis call only when several pieces of evidence require a careful natural-language explanation. Skip it when a deterministic report template communicates the evidence clearly.
 4. Make no LLM call for deterministic filtering, counts, grouping, ID matching, threshold calculations, or time-window calculations.
 
-Set an initial maximum of three LLM calls per investigation as a configurable assumption. The budget is shared across service selection, drill-down planning, refinement, and synthesis: a typical run uses one plan and one drill-down; the third call can be used for either a final refinement or a final synthesis, not both. If the question is ambiguous, a service-selection call consumes one slot. This favors useful reasoning while avoiding unnecessary model calls. The LLM may propose a cause, but the report must distinguish evidence from interpretation and must not claim causality merely because two events happened close together.
+Set an initial maximum of three LLM calls per investigation as a configurable assumption. The limit is shared across service selection, drill-down planning, refinement, and synthesis: a typical run uses one plan and one drill-down; the third call can be used for either a final refinement or a final synthesis, not both. If the question is ambiguous, a service-selection call consumes one slot. This favors useful reasoning while avoiding unnecessary model calls. The LLM may propose a cause, but the report must distinguish evidence from interpretation and must not claim causality merely because two events happened close together.
 
-### 10. Tool budget and stop conditions
+### 10. Tool limit and stop conditions
 
-A tool budget is a per-investigation limit on work. It protects cost, backend load, and response time. It can include:
+A tool limit is a per-investigation limit on work. It protects cost, backend load, and response time. It can include:
 
 - Maximum MCP calls overall and per source.
 - Maximum time range and query resolution.
@@ -303,7 +303,7 @@ A tool budget is a per-investigation limit on work. It protects cost, backend lo
 - Maximum LLM calls and output size.
 - Per-tool timeouts and a total investigation deadline.
 
-Store the budget and consumption in investigation state. Stop when the plan has enough evidence, no useful source remains, or any configured limit is reached. The report should be generated from the evidence already collected and say when a limit materially restricted coverage.
+Store the limit and consumption in investigation state. Stop when the plan has enough evidence, no useful source remains, or any configured limit is reached. The report should be generated from the evidence already collected and say when a limit materially restricted coverage.
 
 The exact numeric limits should be selected after measuring local backends and expected workload. Initial examples such as at most 12 tool calls, at most 3 LLM calls, and p95 completion under 60 seconds are hypotheses to test, not production guarantees or achieved results. Record actual values from evaluation runs before making performance claims.
 
@@ -441,15 +441,15 @@ Instrument OpsPilot itself with OpenTelemetry. Add spans for intake, queue wait,
 
 Treat initial targets such as p95 under 60 seconds, no more than 12 tool calls, and no more than 3 LLM calls as hypotheses. The evaluation harness should measure them and the README should report actual results. Do not claim broad scalability from an architecture diagram; if making a concurrency claim, load-test a stated number of concurrent runs against mocked or controlled LLM and telemetry backends.
 
-An on-call investigation tool is likely to handle a modest number of concurrent investigations. The queue is justified by long-running jobs, retries, progress, and budget enforcement; it need not be justified by huge throughput.
+An on-call investigation tool is likely to handle a modest number of concurrent investigations. The queue is justified by long-running jobs, retries, progress, and limit enforcement; it need not be justified by huge throughput.
 
 ## Architecture decisions and scope
 
 | Decision | Initial recommendation | Reason / revisit when |
 |---|---|---|
 | Queue | PostgreSQL jobs table in every environment, with `LISTEN`/`NOTIFY` wake-ups and a 60-second recovery check. | One queue implementation and one set of transaction/retry semantics from laptop to production. Revisit only if measured scale or reliability needs justify changing the architecture. |
-| Orchestration | Explicit persisted state machine with bounded rounds. | Makes state transitions and reliability concepts visible. Consider LangGraph later if branching/checkpoint complexity justifies it. |
-| MCP | Standalone server with typed, read-only tools and closed metric-intent enums. | Makes the tools reusable and prevents model-authored arbitrary queries. |
+| Orchestration | PostgreSQL job ownership and a LangGraph collection workflow. | The worker can route from metrics directly to changes or through traces and logs. |
+| MCP | Standalone server with typed, read-only tools and closed metric-name enums. | Makes the tools reusable and prevents model-authored arbitrary queries. |
 | Change events | Structured OTLP logs in the existing log backend. | Avoids operating a separate change-event store. First check whether the upstream demo already emits the event; otherwise add a small flagd watcher. |
 | LLM usage | Planner for language-dependent selection, evidence-informed bounded refinement, optional synthesis. | Keep deterministic work in code; measure whether each call improves results. |
 | RAG/runbooks | Defer initially. | Add only if evaluation shows the planner lacks required domain context. Do not add retrieval solely for a technology keyword. |
@@ -458,7 +458,7 @@ An on-call investigation tool is likely to handle a modest number of concurrent 
 
 1. **Vertical slice:** chat/API container, separate worker container, PostgreSQL persistence and jobs table, standalone MCP container, typed metrics and trace tools, deterministic triage, templated report, and three evaluation scenarios—no LLM required. Use this same topology in Docker Compose and production.
 2. **Evaluation and safety:** expand scenario fixtures; add citation/schema verification, negative cases, and baseline metrics.
-3. **LLM planning:** add structured planning, catalog validation, evidence-informed bounded drill-downs, and tool/LLM budgets.
+3. **LLM planning:** add structured planning, catalog validation, evidence-informed bounded drill-downs, and tool/LLM limits.
 4. **Logs and changes:** add log search and structured flag-change logs through the existing backend; add a flagd watcher only if upstream lacks the signal.
 5. **Reliability and scale:** harden PostgreSQL job leases, heartbeat renewal, retries/dead-letter state, immutable run revisions, SSE or polling progress, and worker horizontal scaling. These boundaries exist from the first slice; this stage improves them rather than changing the queue or process topology.
 6. **Polish:** self-tracing, measured evaluation results in the README, a concurrency test with controlled backends, and a short reproducible demo.
@@ -471,13 +471,13 @@ Describe the system as a **bounded, evidence-grounded investigation workflow**. 
 
 - OpenTelemetry signals, instrumentation, context propagation, and Collector pipelines.
 - Service catalogs and dependency maps.
-- Human-language intent parsing and structured LLM planning.
+- Understanding human-language requests and structured LLM planning.
 - MCP tool contracts and backend adapters.
 - Asynchronous job queues, worker pools, retries, idempotency, and dead-letter queues.
 - PostgreSQL persistence, checkpoints, and investigation state.
 - Time windows, metrics queries, trace/log correlation, and change-event analysis.
 - Evidence reduction, citations, partial coverage, and cautious diagnosis.
-- LLM tool budgets, context minimization, and cost-aware deterministic processing.
+- LLM tool limits, context minimization, and cost-aware deterministic processing.
 - Chat UI progress, editable parameters, and report visualization.
 - Independent service deployment and horizontal worker scaling.
 
@@ -485,7 +485,7 @@ Describe the system as a **bounded, evidence-grounded investigation workflow**. 
 
 The target project is a chat-driven, evidence-first investigation system. The engineer supplies a question and optionally a time; no service, trace ID, or query syntax is required. The API parses supported time expressions without an LLM, defaults to request time when time is missing or unclear, clamps the query end for ingestion lag, creates an incident window and equal-length baseline, then shows the resolved window for editing. Each question/window pair is an immutable run; an edit creates a linked run.
 
-The worker runs a persisted, bounded state machine. Deterministic triage checks golden signals and baselines; the LLM selects validated drill-down intents from a catalog when language understanding is useful. A standalone MCP server provides typed, read-only queries over existing Prometheus, Jaeger, and log backends. Code reduces and correlates evidence, validates citations, and builds the report. A maximum of three LLM calls per investigation is an initial configurable assumption; deterministic work does not consume a model call. PostgreSQL is both the investigation store and the queue in every environment; workers use row claims plus `LISTEN`/`NOTIFY` and a 60-second fallback check.
+The worker runs a persisted, bounded state machine. Deterministic triage checks golden signals and baselines; the LLM selects validated follow-up checks from a catalog when language understanding is useful. A standalone MCP server provides typed, read-only queries over existing Prometheus, Jaeger, and log backends. Code reduces and correlates evidence, validates citations, and builds the report. A maximum of three LLM calls per investigation is an initial configurable assumption; deterministic work does not consume a model call. PostgreSQL is both the investigation store and the queue in every environment; workers use row claims plus `LISTEN`/`NOTIFY` and a 60-second fallback check.
 
 The OpenTelemetry demo remains a separate telemetry-producing project. It instruments demo services and emits traces, metrics, logs, and flag-change events as structured logs. First check whether the upstream demo already emits flag-change events; if not, add a small watcher alongside the demo rather than forking it. The Collector routes telemetry to the existing backends. OpsPilot reads the resulting data through MCP tools and is responsible for the investigation, not for generating or owning the demo application's telemetry.
 

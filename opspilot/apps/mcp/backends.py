@@ -205,13 +205,13 @@ def _duration(value: timedelta) -> str:
 
 def query_metrics(
     service: ServiceDefinition,
-    intent: str,
+    metric_name: str,
     baseline: list[str],
     incident: list[str],
 ) -> dict[str, Any]:
     """Execute an allow-listed metrics template for two comparison windows."""
-    if intent not in service.metric_intents:
-        raise ValueError("Metric intent is not enabled for this catalog service")
+    if metric_name not in service.metric_names:
+        raise ValueError("Metric is not enabled for this catalog service")
     windows = validate_windows(baseline, incident)
     try:
         prometheus_url = _base_url("OPSPILOT_PROMETHEUS_URL")
@@ -226,9 +226,9 @@ def query_metrics(
             at = f"{end.timestamp():.3f}"
             window = _duration(duration)
             records: dict[str, Any] = {
-                "id": f"ev_{service.id}_{intent}_{phase}",
+                "id": f"ev_{service.id}_{metric_name}_{phase}",
                 "service": service.id,
-                "intent": intent,
+                "metric_name": metric_name,
                 "phase": phase,
                 "source": "prometheus",
                 "window_start": start.isoformat(),
@@ -237,7 +237,7 @@ def query_metrics(
                 "template_version": "generic-span-metrics-v1",
                 "status": "ok",
             }
-            if intent == "latency_p95":
+            if metric_name == "latency_p95":
                 query = (
                     "histogram_quantile(0.95, sum by (le) (rate("
                     f"traces_span_metrics_duration_milliseconds_bucket{selector}"
@@ -258,18 +258,20 @@ def query_metrics(
                     f"{selector}[{window}] @ {at}))"
                 )
                 requests = _instant_query(prometheus_url, request_query)
-                records["metric"] = intent
-                if intent == "request_error_rate":
+                records["metric"] = metric_name
+                if metric_name == "request_error_rate":
                     records["rate_percent"] = None
                 records["unit"] = (
-                    "requests per second" if intent == "request_rate" else "percent"
+                    "requests per second"
+                    if metric_name == "request_rate"
+                    else "percent"
                 )
                 records["requests"] = (
                     round(requests, 3) if requests is not None else None
                 )
                 if requests is None:
                     records.update(value=None, errors=None, status="empty")
-                elif intent == "request_rate":
+                elif metric_name == "request_rate":
                     records.update(
                         value=round(requests / duration.total_seconds(), 6),
                         errors=None,
@@ -298,14 +300,14 @@ def query_metrics(
         return {
             "status": "ok" if any(row["status"] == "ok" for row in output) else "empty",
             "service": service.id,
-            "intent": intent,
+            "metric_name": metric_name,
             "records": output,
         }
     except BackendUnavailable as exc:
         return {
             "status": backend_status(exc),
             "service": service.id,
-            "intent": intent,
+            "metric_name": metric_name,
             "source": "prometheus",
             "reason": str(exc),
             "records": [],

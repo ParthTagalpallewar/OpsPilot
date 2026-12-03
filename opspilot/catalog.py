@@ -13,8 +13,10 @@ from typing import Any
 SERVICE_ID = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 LABEL_NAME = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 LABEL_VALUE = re.compile(r"^[a-zA-Z0-9_.-]{1,128}$")
-METRIC_INTENTS = {"request_error_rate", "request_rate", "latency_p95"}
-SIGNALS = {"metrics", "traces", "logs"}
+ALIAS_START = re.compile(r"(?<![a-z0-9])(?:[a-z0-9]+|[^a-z0-9])")
+ALIAS_WORD_CHARACTER = re.compile(r"[a-z0-9]")
+SUPPORTED_METRIC_NAMES = {"request_error_rate", "request_rate", "latency_p95"}
+SUPPORTED_TELEMETRY_TYPES = {"metrics", "traces", "logs"}
 
 
 @dataclass(frozen=True)
@@ -27,8 +29,8 @@ class ServiceDefinition:
     loki_service_label: str
     loki_service_value: str
     dependencies: tuple[str, ...]
-    metric_intents: tuple[str, ...]
-    signals: tuple[str, ...]
+    metric_names: tuple[str, ...]
+    telemetry_types: tuple[str, ...]
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -36,8 +38,8 @@ class ServiceDefinition:
             "display_name": self.display_name,
             "aliases": list(self.aliases),
             "dependencies": list(self.dependencies),
-            "metric_intents": list(self.metric_intents),
-            "signals": list(self.signals),
+            "metric_names": list(self.metric_names),
+            "telemetry_types": list(self.telemetry_types),
         }
 
 
@@ -50,6 +52,7 @@ class ServiceCatalog:
         self._services = {service.id: service for service in services}
         if len(self._services) != len(services):
             raise ValueError("Service catalog contains duplicate IDs")
+        self._aliases_by_start: dict[str, list[tuple[str, ServiceDefinition]]] = {}
         for service in services:
             unknown = set(service.dependencies) - self._services.keys()
             if unknown:
@@ -57,6 +60,14 @@ class ServiceCatalog:
                     f"{service.id} has unknown dependencies: "
                     f"{', '.join(sorted(unknown))}"
                 )
+            for alias in service.aliases:
+                normalized_alias = alias.casefold()
+                # Index by the first word or punctuation character. Keep the
+                # full alias for the exact match, including spaces and hyphens.
+                if start := ALIAS_START.match(normalized_alias):
+                    self._aliases_by_start.setdefault(start.group(), []).append(
+                        (normalized_alias, service)
+                    )
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> ServiceCatalog:
@@ -78,6 +89,9 @@ class ServiceCatalog:
 
     @staticmethod
     def _parse_service(row: Any) -> ServiceDefinition:
+        if isinstance(row, dict) and "signals" in row and "telemetry_types" not in row:
+            row = row.copy()
+            row["telemetry_types"] = row.pop("signals")
         fields = {
             "id",
             "display_name",
@@ -87,8 +101,8 @@ class ServiceCatalog:
             "loki_service_label",
             "loki_service_value",
             "dependencies",
-            "metric_intents",
-            "signals",
+            "metric_names",
+            "telemetry_types",
         }
         if not isinstance(row, dict) or set(row) != fields:
             raise ValueError("Each catalog service must use the exact version 1 fields")
@@ -121,14 +135,16 @@ class ServiceCatalog:
         aliases = ServiceCatalog._string_list(row["aliases"], "aliases", service_id)
         if not aliases:
             raise ValueError(f"Service {service_id} needs at least one alias")
-        metric_intents = ServiceCatalog._string_list(
-            row["metric_intents"], "metric_intents", service_id
+        metric_names = ServiceCatalog._string_list(
+            row["metric_names"], "metric_names", service_id
         )
-        signals = ServiceCatalog._string_list(row["signals"], "signals", service_id)
-        if not metric_intents or set(metric_intents) - METRIC_INTENTS:
-            raise ValueError(f"Service {service_id} has invalid metric_intents")
-        if not signals or set(signals) - SIGNALS:
-            raise ValueError(f"Service {service_id} has invalid signals")
+        telemetry_types = ServiceCatalog._string_list(
+            row["telemetry_types"], "telemetry_types", service_id
+        )
+        if not metric_names or set(metric_names) - SUPPORTED_METRIC_NAMES:
+            raise ValueError(f"Service {service_id} has invalid metric_names")
+        if not telemetry_types or set(telemetry_types) - SUPPORTED_TELEMETRY_TYPES:
+            raise ValueError(f"Service {service_id} has invalid telemetry types")
         dependencies = ServiceCatalog._string_list(
             row["dependencies"], "dependencies", service_id
         )
@@ -141,8 +157,8 @@ class ServiceCatalog:
             loki_service_label=row["loki_service_label"],
             loki_service_value=row["loki_service_value"],
             dependencies=tuple(dependencies),
-            metric_intents=tuple(metric_intents),
-            signals=tuple(signals),
+            metric_names=tuple(metric_names),
+            telemetry_types=tuple(telemetry_types),
         )
 
     @staticmethod
@@ -177,22 +193,37 @@ class ServiceCatalog:
     def public_services(self) -> list[dict[str, Any]]:
         return [service.public_dict() for service in self.services]
 
-    def resolve_question(self, question: str) -> ServiceDefinition | None:
+    def resolve_question(self, question: str) -> list[ServiceDefinition]:
+        """Return each named service once, in order of first mention."""
         normalized = question.casefold()
-        matches = []
-        for service in self.services:
-            for alias in service.aliases:
-                pattern = rf"(?<![a-z0-9]){re.escape(alias.casefold())}(?![a-z0-9])"
-                if re.search(pattern, normalized):
-                    matches.append((len(alias), service))
-                    break
-        if not matches:
-            return None
-        longest = max(length for length, _ in matches)
-        winners = {
-            service.id: service for length, service in matches if length == longest
-        }
-        return next(iter(winners.values())) if len(winners) == 1 else None
+        matches: dict[str, ServiceDefinition] = {}
+        for token in ALIAS_START.finditer(normalized):
+            start = token.start()
+            for alias, service in self._aliases_by_start.get(token.group(), ()):
+                end = start + len(alias)
+                if normalized.startswith(
+                    alias, start
+                ) and not ALIAS_WORD_CHARACTER.match(normalized, end):
+                    matches.setdefault(service.id, service)
+        return list(matches.values())
+
+    def expand_dependencies(
+        self, services: list[ServiceDefinition], depth: int = 2
+    ) -> tuple[ServiceDefinition, ...]:
+        """Keep the named services first, then add dependencies level by level."""
+        visited = {service.id: service for service in services}
+        frontier = tuple(visited.values())
+        for _ in range(depth):
+            next_level = {}
+            for service in frontier:
+                for dependency_id in service.dependencies:
+                    if dependency_id not in visited:
+                        next_level[dependency_id] = self._services[dependency_id]
+            if not next_level:
+                break
+            visited.update(next_level)
+            frontier = tuple(next_level.values())
+        return tuple(visited.values())
 
 
 CATALOG = ServiceCatalog.load()

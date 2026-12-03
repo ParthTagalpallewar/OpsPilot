@@ -16,27 +16,25 @@ from opspilot.catalog import CATALOG
 
 
 def query_onset(
-    service: str, intent: str, baseline_value: float, start: str, end: str
+    service: str, metric_name: str, baseline_value: float, start: str, end: str
 ) -> dict:
     definition = CATALOG.get(service)
     if (
         definition is None
-        or "metrics" not in definition.signals
-        or intent not in definition.metric_intents
-        or intent not in {"request_error_rate", "latency_p95"}
+        or "metrics" not in definition.telemetry_types
+        or metric_name not in definition.metric_names
+        or metric_name not in {"request_error_rate", "latency_p95"}
         or not math.isfinite(baseline_value)
         or baseline_value < 0
     ):
-        raise ValueError("Invalid service, intent, or baseline for onset search")
+        raise ValueError("Invalid service, metric, or baseline for onset search")
 
     first, last = _parse_bounds(start, end)
     labels = (
         f'service_name="{definition.prometheus_service_name}",'
         'span_kind="SPAN_KIND_SERVER"'
     )
-    if service == "checkout" and intent == "request_error_rate":
-        labels += ',span_name="oteldemo.CheckoutService/PlaceOrder"'
-    if intent == "request_error_rate":
+    if metric_name == "request_error_rate":
         count = "traces_span_metrics_calls_total"
         errors = labels + ',status_code="STATUS_CODE_ERROR"'
         query = (

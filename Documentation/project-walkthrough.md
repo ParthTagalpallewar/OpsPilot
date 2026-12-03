@@ -135,15 +135,15 @@ Read the question once as an engineer, then follow the clues the code uses.
 
 **Which service?** The worker looks up names in the service catalog. An *alias* is another name for the same service. For example, “check-out” and “check out service” both match checkout. “Charge service” matches payment. Capital letters do not change the match. [Service names](../opspilot/service_catalog.json) · [Name matching](../opspilot/catalog.py)
 
-**What should we measure?** The code calls this choice the *intent*. It checks the rows below in order. The first matching row wins. If a service does not support the chosen measurement, the worker uses the first measurement listed for that service. [Planner rules](../opspilot/apps/worker/planner.py)
+**What should we measure?** The planner collects the metric names that match the question in the order below. For example, “Is payment slow and are errors rising?” selects both latency and error rate. If the question matches no metric words, the planner starts with error rate. If a service supports none of the selected metrics, the worker uses the first metric listed for that service. [Planner rules](../opspilot/apps/worker/planner.py)
 
 | Order | Words the worker looks for | What the worker measures |
 |---|---|---|
 | 1 | slow, latency, response time, taking too long, sluggish | `latency_p95`. Imagine lining up 100 request times from fastest to slowest. This is roughly the time at position 95. |
 | 2 | traffic, request volume, request rate, throughput | `request_rate`. How many requests arrive per unit of time? |
-| 3 | Neither group matched | `request_error_rate`. What share of requests failed? |
+| 3 | fail, error, down, outage, broken, unavailable, not working | `request_error_rate`. What share of requests failed? |
 
-Try comparing **“How is checkout?”** with **“Why did checkout fail?”** Both reach row 3 and start with the error rate. The word “fail” gives the second question one more instruction: search for traces after reading the metrics. A trace shows the path of one request. For the first question, the worker uses the metric results to decide whether to look deeper. You can also find “Why is payment slow?” in the tests and check which row it reaches. [Worker tests](../tests/phase1/test_worker_report.py)
+Try comparing **“How is checkout?”** with **“Why did checkout fail?”** Both start with the error rate. In the first question it is the default, and in the second, “fail” selects it. That word also tells the worker to search for traces after reading the metrics. A trace shows the path of one request. For the first question, the worker uses the metric results to decide whether to look deeper. [Worker tests](../tests/phase1/test_worker_report.py)
 
 **When does a language model help?** If the rules cannot build a plan and a model is configured, the worker asks it to choose a service and a measurement from the catalog. Python checks the answer against the catalog. If there is still no valid choice, OpsPilot records that it could not match the question and skips the telemetry queries. For our checkout example, the rules already supply the plan. [Worker decision](../opspilot/apps/worker/orchestrator.py) · [Model answer checks](../opspilot/apps/worker/language.py)
 
@@ -229,7 +229,7 @@ Read the job recovery design for the first table and the metric tests for the se
 Use this step when you want to see the whole path work on your machine. You will need the shop running, traffic passing through it, and OpsPilot connected to its data sources.
 
 1. **Start the shop.** In the companion OpenTelemetry Demo repository, follow its README to start the demo and its telemetry services. Let it generate traffic during the period you want to investigate.
-2. **Prepare OpsPilot.** In the OpsPilot README, follow **Run with Docker Compose** to set up the database password file and operator credentials file. The operator token lets you use the chat. Check the data source addresses against your demo setup. [OpsPilot setup](../README.md)
+2. **Prepare OpsPilot.** In the OpsPilot README, follow **Run with Docker Compose** to set up the database password file. The shared API password lets you use the chat. Check the data source addresses against your demo setup. [OpsPilot setup](../README.md)
 3. **Start OpsPilot.** From the folder containing the OpsPilot README, run the commands below after completing the setup.
 
    ```bash
@@ -237,7 +237,7 @@ Use this step when you want to see the whole path work on your machine. You will
    docker compose -f infra/docker/docker-compose.yml up --no-build
    ```
 
-4. **Ask the question.** Open [the local chat page](http://127.0.0.1:8000/chat) and enter the operator token. Ask **“Why did checkout fail 20 minutes ago?”** If the shop has just started, choose a time for which it has collected traffic.
+4. **Ask the question.** Open [the local chat page](http://127.0.0.1:8000/chat) and enter the shared API password. Ask **“Why did checkout fail 20 minutes ago?”** If the shop has just started, choose a time for which it has collected traffic.
 5. **Follow the ticket.** Find the investigation ID, the two windows, and a progress message. Refresh the page and find the same investigation again.
 6. **Verify one finding.** Read the report, open a cited evidence record, and explain what it shows. A live run may show normal traffic or too little data. Use the actual reading to explain your conclusion.
 
@@ -247,12 +247,11 @@ Use this step when you want to see the whole path work on your machine. You will
 
 ### Debug the chat in VS Code
 
-Open the repository folder that contains `pyproject.toml`. To use **OpsPilot: live chat API**, create a local `.vscode/.env` with the database connection URL and the paths to your existing credentials files.
+Open the repository folder that contains `pyproject.toml`. To use **OpsPilot: live chat API**, create a local `.vscode/.env` with the database connection URL and the database password file path.
 
 ```dotenv
 OPSPILOT_DATABASE_DSN=postgresql://opspilot@127.0.0.1:5432/opspilot
 OPSPILOT_DB_PASSWORD_FILE=/path/to/postgres-password.txt
-OPSPILOT_API_CREDENTIALS=/path/to/credentials.json
 ```
 
 Use the port your PostgreSQL container publishes. The debugger reads the database password from the file and serves the chat on [port 8010](http://127.0.0.1:8010/chat). Leave the worker and MCP running so they can process the investigation.
@@ -269,7 +268,7 @@ You have now seen the path from question to report. The project’s design notes
 | [2 · Reliable jobs](phase2/LLD.md) | How can work survive a crash, a retry, or a lost connection? |
 | [3 · More evidence](phase3/LLD.md) | How does the worker choose a service and follow metrics into traces and logs? |
 | [4 · Recent changes](phase4/LLD.md) | If someone changed a shop setting near the time of the failures, what evidence shows whether the service was affected? |
-| [5 · Language models and limits](phase5/LLD.md) | Where can a model help the worker plan? How does a budget limit the calls made for one investigation? |
+| [5 · Language models and limits](phase5/LLD.md) | Where can a model help the worker plan? How does a limit limit the calls made for one investigation? |
 | [6 · Checking quality](phase6/LLD.md) | How do developers test the quality of the answers and see what OpsPilot itself is doing? |
 | [7 · Release and recovery](phase7/LLD.md) | How do you run the system, back up its data, and restore it after a problem? |
 | [8 · Suggested checks](phase8/LLD.md) | How does the worker find a relevant **runbook**, a written guide with checks an engineer can try next? |

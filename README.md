@@ -1,165 +1,124 @@
 # OpsPilot
 
-OpsPilot is a learning project for evidence-backed service investigations. An engineer asks a question in plain language, optionally supplies a time, and receives a report backed by telemetry evidence.
+OpsPilot investigates questions about live services. Ask **“Why did checkout fail 20 minutes ago?”** in the browser. The worker compares measurements from before and during the problem, follows relevant requests through traces and logs, and saves a report with links to the evidence.
 
-Phase 1 delivers a live Prometheus investigation for checkout. Phase 2 adds recoverable PostgreSQL jobs, worker leases, retries, durable progress, cancellation, and linked time-window revisions. Phase 3 adds catalog-based service selection and a deterministic metrics → traces → logs investigation through MCP. These phases do not call an LLM. See [the HLD](Documentation/HLD.md), [the Phase 1 LLD](Documentation/phase-1/LLD.md), [the Phase 2 LLD](Documentation/phase2/LLD.md), [the Phase 3 LLD](Documentation/phase3/LLD.md), and [the implementation phases](Documentation/implementation-phases.md).
+A language model is optional. The built-in planner recognizes services and metric words using the service catalog. For a worked example you can follow in the debugger, read [From a question to a report](Documentation/query-convertion-to-mcp-calls.md).
 
-## Services
+## How one investigation works
 
-| Service | Responsibility |
-|---|---|
-| `api` | Serves the chat page and HTTP API from one origin; saves requests and serves saved results. |
-| `worker` | Claims jobs, resolves the service and metric intent from the catalog, orchestrates bounded telemetry tools, and saves the cited report. |
-| `mcp` | Exposes typed, read-only tools for Prometheus metrics, Jaeger traces, and OpenSearch or Loki logs. |
-| `postgres` | Stores investigations, jobs, evidence, reports, and progress events. |
+1. **Save the question.** The FastAPI service records the question and two time windows in PostgreSQL. The incident window covers the suspected problem. The baseline covers an equally long period immediately before it.
+2. **Choose the checks.** A worker claims the job. The planner finds the services named in the question, follows up to two levels of dependencies, and pairs each service with the requested metrics it supports.
+3. **Collect measurements.** The worker makes one MCP tool call per service–metric pair. Each call returns measurements for both windows.
+4. **Follow the evidence.** LangGraph routes the worker through the collection stages shown below. When a trace contains a failed step, its service name and trace ID help the worker find logs for that same request.
+5. **Publish the report.** The worker connects observations to evidence, records missing data, validates citations, and saves the result. The browser displays progress while the investigation runs.
 
-The API and chat UI are one service. The worker and MCP server are separate processes. PostgreSQL is the workflow database and queue in development and production. `LISTEN`/`NOTIFY` wakes workers quickly; a database scan (up to 60 seconds while idle) recovers from missed notifications. The job row is the durable source of truth. Each worker claim has an expiring lease and fencing token, so a stale worker cannot publish after another worker takes over.
+```text
+Metrics → trace target found → Traces → Logs → Changes → Finish
+Metrics → no trace target ──────────────────→ Changes → Finish
+```
 
-## Run with Docker Compose
+For example, **“Compare latency and error rate for payment and shipping”** produces four metric checks. If payment errors increase and that is the first qualifying check, the worker searches payment traces. The report still includes shipping’s measurements. The changes step searches for recent feature flag changes when the tool is available. [Selection rules](opspilot/apps/worker/planner.py) · [Collection graph](opspilot/apps/worker/orchestrator.py)
 
-Start the OpenTelemetry Demo and its telemetry backends first. Compose defaults are Prometheus `http://host.docker.internal:9090`, Jaeger `http://host.docker.internal:50070/jaeger/ui`, and OpenSearch `http://host.docker.internal:50069`.
+## Where the data comes from
 
-Generate a PostgreSQL password, save it in a file, and set `OPSPILOT_DB_PASSWORD_PATH` to the absolute path. Create a JSON array of operator credentials and set `OPSPILOT_API_CREDENTIALS_FILE` to its absolute path. Each entry has `principal`, `role`, and a randomly generated `token` of at least 32 characters. Keep that file outside version control and readable by the API container. Enter the token in chat or pass it as an `Authorization: Bearer` header.
+| Question | MCP tool | Source and result |
+|---|---|---|
+| Did latency, traffic, or errors change? | `query_metrics` | Prometheus returns p95 latency in milliseconds, requests per second, or the percentage of requests that failed. |
+| When did the increase begin? | `query_onset` | Prometheus can narrow the time range for a trace search. |
+| What happened during one request? | `search_traces` | Jaeger returns traces and their timed steps, called spans. |
+| What did the service log? | `search_logs` | OpenSearch, or Loki when OpenSearch is unset, returns matching log entries. |
+| Did a feature flag change around that time? | `search_changes` | OpenSearch returns matching flag-change events when the demo publishes them. |
 
-From the OpsPilot repository root:
+The built-in catalog lists 12 services and three metrics. PostgreSQL stores jobs, progress events, reports, and evidence. [Service catalog](opspilot/service_catalog.json) · [Database tables and job states](Documentation/database-and-states.md)
+
+## Run a live investigation with Docker
+
+You need Docker Compose and a running OpenTelemetry Demo generating traffic. Start its telemetry backends first. Run the following commands from the OpsPilot directory containing `pyproject.toml`.
+
+**1. Set up the PostgreSQL password.** For an existing database, point `OPSPILOT_DB_PASSWORD_PATH` at its existing password file. For a new local database, create one:
+
+```bash
+mkdir -p "$HOME/.config/opspilot"
+export OPSPILOT_DB_PASSWORD_PATH="$HOME/.config/opspilot/postgres-password"
+(umask 077; test -e "$OPSPILOT_DB_PASSWORD_PATH" || openssl rand -hex 24 > "$OPSPILOT_DB_PASSWORD_PATH")
+```
+
+**2. Check the telemetry addresses.** The Compose MCP service defaults to Prometheus on host port `9090`, Jaeger on `50070/jaeger/ui`, and OpenSearch on `50069`. Use `docker ps` to see your demo’s published ports. If they differ, export the corresponding URLs before starting OpsPilot. For example, for Jaeger on host port 63164:
+
+```bash
+export OPSPILOT_JAEGER_URL=http://host.docker.internal:63164/jaeger/ui
+```
+
+The other settings are `OPSPILOT_PROMETHEUS_URL` and `OPSPILOT_OPENSEARCH_URL`. To use Loki for logs, set `OPSPILOT_OPENSEARCH_URL` to an empty string and set `OPSPILOT_LOKI_URL` to your Loki address.
+
+**3. Start OpsPilot.**
 
 ```bash
 docker compose -f infra/docker/docker-compose.yml build api
-docker compose -f infra/docker/docker-compose.yml up --no-build
+docker compose -f infra/docker/docker-compose.yml up -d --no-build
+docker compose -f infra/docker/docker-compose.yml ps
 ```
 
-Open [http://127.0.0.1:8000/chat](http://127.0.0.1:8000/chat). The first API/worker startup applies the versioned PostgreSQL migration. Set `OPSPILOT_PROMETHEUS_URL`, `OPSPILOT_JAEGER_URL`, or `OPSPILOT_OPENSEARCH_URL` in the shell or a Compose `.env` file when your telemetry backends use different addresses. For a Loki deployment, set `OPSPILOT_OPENSEARCH_URL=` and supply `OPSPILOT_LOKI_URL`. The MCP server reads these URLs; the worker does not receive backend credentials.
+The API, worker, and MCP service share the application image. The API and worker initialize the four application tables from [schema.sql](opspilot/schema.sql).
 
-Configure Prometheus access with read-only credentials where authentication is enabled. If the MCP server uses a different Docker DNS name or port, set `OPSPILOT_MCP_ALLOWED_HOSTS` to the comma-separated `Host` values the worker will use, such as `telemetry-tools:8001`.
+**4. Open the chat.** Go to [the Compose chat page](http://127.0.0.1:8000/chat), enter the shared development password defined in [auth.py](opspilot/apps/api/auth.py), and click **Apply password**. Ask about a service and time period for which the demo has generated traffic. Open an evidence item in the finished report to inspect the underlying measurement, span, or log.
 
-## Ask through the chat UI
+## Debug the same flow in VS Code
 
-Enter a question such as:
+Use this setup to step from your browser question into the worker and MCP source code.
 
-> Why did checkout fail 20 minutes ago?
+1. Open the repository folder containing `pyproject.toml`. Install Python 3.12 or later, `uv`, and the VS Code Python debugger. Run `uv sync --locked --extra postgres`.
+2. Keep PostgreSQL and the demo telemetry services running. Stop the Compose worker and MCP service before launching their local equivalents. A Docker worker connected to the same database can claim your job first.
+3. In `.vscode/.env`, set `OPSPILOT_DATABASE_DSN` to your PostgreSQL connection URL and `OPSPILOT_DB_PASSWORD_FILE` to its password file. Use PostgreSQL’s published host port. Check the telemetry ports in the local MCP launch configuration against `docker ps`.
+4. Start **OpsPilot: live chat API**, then **OpsPilot: debug worker and MCP**. Open [the debugger chat page](http://127.0.0.1:8010/chat) and submit a new question. [Launch configurations](.vscode/launch.json)
 
-Or ask “Why did checkout fail?” and OpsPilot uses the request-received time. The selected baseline and incident windows are shown in the UI. Service names are resolved from the question and the catalog; trace IDs are discovered from traces. Neither is a separate required input.
+| To see this happen | Put a breakpoint here |
+|---|---|
+| Browser question becomes a saved job | `ask()` in [API main](opspilot/apps/api/main.py) |
+| Question becomes service–metric pairs | `create_plan()` in [planner.py](opspilot/apps/worker/planner.py) |
+| Worker sends an MCP call or chooses the trace branch | `_tool_result()` or `next_after_metrics()` in [orchestrator.py](opspilot/apps/worker/orchestrator.py) |
+| MCP reads live metrics | `query_metrics()` in [backends.py](opspilot/apps/mcp/backends.py) |
+| Evidence becomes a report | `build_report()` in [reporting.py](opspilot/apps/worker/reporting.py) |
 
-## Submit through the API
+## HTTP API
 
-Set `OPSPILOT_ACCESS_TOKEN` to your operator token for these commands.
+API clients send the shared password in the `Authorization: Bearer` header. Set `OPSPILOT_ACCESS_TOKEN` in your shell to the password from `auth.py`. Replace port 8000 with 8010 for the debugger API.
 
 ```bash
-curl -H "Authorization: Bearer $OPSPILOT_ACCESS_TOKEN" -i -X POST http://127.0.0.1:8000/v1/chat \
+curl -i http://127.0.0.1:8000/v1/chat \
+  -H "Authorization: Bearer $OPSPILOT_ACCESS_TOKEN" \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: checkout-demo-001' \
   -d '{"question":"Why did checkout fail 20 minutes ago?"}'
 ```
 
-The API returns `202 Accepted` with an investigation ID and the resolved time windows. Follow the saved result using the ID:
+A successful submission returns `202 Accepted`, an investigation ID, and the resolved windows. Reusing the key with the same input returns the original investigation. Use a fresh key for a new question.
 
-```bash
-curl -H "Authorization: Bearer $OPSPILOT_ACCESS_TOKEN" http://127.0.0.1:8000/v1/investigations/INVESTIGATION_ID
-```
-
-The returned report includes evidence IDs. Read one evidence record with:
-
-```bash
-curl -H "Authorization: Bearer $OPSPILOT_ACCESS_TOKEN" http://127.0.0.1:8000/v1/investigations/INVESTIGATION_ID/evidence/EVIDENCE_ID
-```
-
-The `/chat` page keeps the investigation ID in its URL so it can reload the saved status and report after a browser refresh. Reusing the same idempotency key with the same question/time returns the original run; reusing it for different input returns `409 Conflict`.
-
-## Follow progress, cancel, or revise a time window
-
-Progress events are saved in PostgreSQL. Follow them from a terminal with Server-Sent Events; reconnecting with the last event ID replays events that arrived while disconnected:
-
-```bash
-curl -H "Authorization: Bearer $OPSPILOT_ACCESS_TOKEN" -N -H 'Accept: text/event-stream' \
-  http://127.0.0.1:8000/v1/investigations/INVESTIGATION_ID/events
-```
-
-Cancel a run with:
-
-```bash
-curl -H "Authorization: Bearer $OPSPILOT_ACCESS_TOKEN" -X POST http://127.0.0.1:8000/v1/investigations/INVESTIGATION_ID/cancel
-```
-
-To investigate a different time range, create a linked revision. The original run keeps its own window, evidence, and report. An active parent run receives a cancellation request when the new revision is accepted.
-
-```bash
-curl -H "Authorization: Bearer $OPSPILOT_ACCESS_TOKEN" -X POST http://127.0.0.1:8000/v1/investigations/INVESTIGATION_ID/revisions \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: checkout-window-edit-001' \
-  -d '{"window_start":"2026-11-29T12:00:00Z","window_end":"2026-11-29T12:15:00Z"}'
-```
-
-The revision API accepts a timezone-aware window between one second and one hour, ending far enough in the past to account for configured ingestion lag. The baseline is the same duration immediately before the selected window. Creating a revision cancels older ready work and requests cancellation of older running work in that investigation chain. The API returns the new investigation ID; use it to follow progress and read the separate report.
-
-## Phase 3 live workflow and isolated MCP demo
-
-The production worker resolves a catalog service and metric intent, compares metrics first, then searches traces when the question or metric evidence warrants deeper diagnosis. It searches redacted logs for relevant trace IDs and persists normalized evidence. The deterministic planner does not call an LLM.
-
-The fixture-backed MCP demo remains an isolated learning example. It previews the same sequence but does not connect to OpsPilot's database or live telemetry backends.
-
-From the repository root, run:
-
-```bash
-uv run python -m examples.phase3_mcp_demo.client "Why did checkout fail?"
-```
-
-The client starts the MCP fixture server over stdio, discovers its tools, makes bounded calls, and prints a reduced incident summary with evidence. It is kept under `examples/` and is not wired into the API or production worker.
-
-Worker reliability settings can be tuned through `JOB_LEASE_SECONDS` (default 90), `JOB_HEARTBEAT_SECONDS` (default 30), `JOB_MAX_ATTEMPTS` (default 5), `JOB_RETRY_BASE_SECONDS` (default 5), `JOB_RETRY_MAX_SECONDS` (default 300), and `WORKER_IDLE_SCAN_SECONDS` (default 60). The heartbeat must be shorter than the lease. Retry time is stored in PostgreSQL so a worker does not sleep while holding a job. `DATABASE_CONNECT_TIMEOUT_SECONDS` (default 5) bounds connection attempts so a broken database connection cannot leave a heartbeat thread waiting forever.
-
-## Run the application processes locally
-
-Install the locked dependencies, including the PostgreSQL extra:
-
-```bash
-uv sync --extra postgres
-```
-
-Set `OPSPILOT_DATABASE_DSN` to a PostgreSQL database and start these three commands in separate terminals. The database schema is applied at startup.
-
-```bash
-uv run uvicorn opspilot.apps.api.main:local_app --factory --host 127.0.0.1 --port 8000
-uv run python -m opspilot.apps.worker.main
-OPSPILOT_PROMETHEUS_URL=http://127.0.0.1:9090 \
-OPSPILOT_JAEGER_URL=http://127.0.0.1:50070/jaeger/ui \
-OPSPILOT_OPENSEARCH_URL=http://127.0.0.1:50069 \
-uv run uvicorn opspilot.apps.mcp.main:app --host 127.0.0.1 --port 8001
-```
-
-Set `OPSPILOT_MCP_URL=http://127.0.0.1:8001/mcp` for the worker process when it is not using the Compose network. For a real investigation, the Demo must be generating traffic and telemetry must be available from the configured Prometheus, Jaeger, and application log endpoints.
-
-Set `OPSPILOT_API_CREDENTIALS` to the bearer credentials JSON file when running outside Compose. Each operator or reviewer can read investigations owned by their principal. Operator credentials also permit submissions and updates.
-
-## Flag change context
-
-Phase 4 reports recent Demo flag changes alongside independent telemetry about service impact. Rebuild the flagd UI from the companion OpenTelemetry Demo checkout with the audit producer installed. Set `OPSPILOT_ENVIRONMENT` on the worker to match the Demo's `DEPLOYMENT_ENVIRONMENT_NAME`. Both default to `demo`. The MCP service reads these events from the configured OpenSearch endpoint. See the [Phase 4 LLD](Documentation/phase4/LLD.md) for the event contract and matching rules.
-
-See the [Phase 7 deployment and recovery guide](Documentation/phase7/LLD.md) for pinned images and backup procedures.
-
-## Suggested checks
-
-OpsPilot shows reviewed runbook steps when an investigation contains matching telemetry. Each suggestion links to the saved runbook excerpt and the telemetry that triggered it. To compare the behavior with and without runbooks, run `uv run --extra postgres python -m evaluations.runner --shadow --candidate runbooks`. See the [Phase 8 LLD](Documentation/phase8/LLD.md).
-
-## Phase boundaries
-
-- Phase 3 uses deterministic catalog-based service and intent selection. It supports request error rate, request rate, and p95 latency intents where configured.
-- MCP validates catalog service IDs, intents, time bounds, and result limits. Callers never submit PromQL, Jaeger query syntax, or LogQL.
-- Empty data, measured zero, and unavailable telemetry are distinct. Empty data does not become a measured zero or filler text in the report.
-- An unsupported service receives an explicit unsupported outcome without an unrelated telemetry query.
-- Phase 5 adds structured language planning and an investigation budget stored in PostgreSQL. Configure a model endpoint with `OPSPILOT_MODEL_ENDPOINT`, `OPSPILOT_MODEL`, and an optional `OPSPILOT_MODEL_TOKEN`. See the [Phase 5 LLD](Documentation/phase5/LLD.md).
-- Phase 2 handles worker crashes with leases and retries, durable reconnectable progress, cancellation, and immutable linked window revisions.
-
-## Repository layout
-
-| Path | Responsibility |
+| Action | Method and path |
 |---|---|
-| `opspilot/apps/api` | Chat UI and investigation HTTP API. |
-| `opspilot/apps/worker` | PostgreSQL queue consumer, deterministic planner, MCP orchestration, and report builder. |
-| `opspilot/apps/mcp` | Standalone read-only MCP telemetry tools and backend adapters. |
-| `opspilot/catalog.py` and `opspilot/service_catalog.json` | Validated service aliases, dependencies, signals, and query labels. |
-| `opspilot/config.py` | Validated job, retry, lease, and event-stream settings shared by API and worker. |
-| `opspilot/investigations.py` | PostgreSQL transactions for accepting, claiming, reading, and completing runs. |
-| `opspilot/time_window.py` | Deterministic time interpretation and baseline/window calculation. |
-| `migrations` | Versioned PostgreSQL schema. |
-| `infra/docker/docker-compose.yml` | Same four service boundaries for local development. |
-| `Documentation` | HLD, Phase 1–4 LLDs, and delivery phases. |
+| Validate the password | `GET /v1/access` |
+| Read status and report | `GET /v1/investigations/{id}` |
+| Follow progress | `GET /v1/investigations/{id}/events` |
+| Inspect cited evidence | `GET /v1/investigations/{id}/evidence/{evidence_id}` |
+| Request cancellation | `POST /v1/investigations/{id}/cancel` |
+| Investigate a revised time window | `POST /v1/investigations/{id}/revisions` with an idempotency key and timezone-aware `window_start` and `window_end` |
+
+## Limits and recovery
+
+Each investigation has a 180-second planning deadline, up to 12 MCP tool calls, and up to 3 model calls. If a limit is reached, the worker can report the evidence already collected. A worker renews its claim with a heartbeat. If it crashes and another attempt is allowed, a replacement worker starts collection again with the saved windows, remaining calls, and original deadline. LangGraph state lives in memory during each attempt. [Limits](opspilot/config.py) · [Recovery rules](Documentation/database-and-states.md)
+
+## Verify changes
+
+```bash
+uv sync --locked --extra postgres
+uv run --extra postgres python -m pytest -q
+uv run --extra postgres python -m evaluations.runner
+```
+
+The evaluation runner starts a temporary local MCP server and checks investigation outcomes against fixtures. To compare reports with and without runbook suggestions, add `--shadow --candidate runbooks` to the evaluation command.
+
+## Further reading
+
+- [Query-to-report revision guide](Documentation/query-convertion-to-mcp-calls.md) — one question, every MCP call, metric calculations, and the trace decision.
+- [Project walkthrough](Documentation/project-walkthrough.md) — a guided reading order for the code.
+- [System design](Documentation/HLD.md) — component boundaries and design decisions.

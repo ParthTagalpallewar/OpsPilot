@@ -10,8 +10,8 @@
       "loki_service_label": "service_name",
       "loki_service_value": "checkout",
       "dependencies": ["payment", "cart", "shipping"],
-      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
-      "signals": ["metrics", "traces", "logs"]
+      "metric_names": ["request_error_rate", "request_rate", "latency_p95"],
+      "telemetry_types": ["metrics", "traces", "logs"]
     },
     {
       "id": "payment",
@@ -22,8 +22,8 @@
       "loki_service_label": "service_name",
       "loki_service_value": "payment",
       "dependencies": [],
-      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
-      "signals": ["metrics", "traces", "logs"]
+      "metric_names": ["request_error_rate", "request_rate", "latency_p95"],
+      "telemetry_types": ["metrics", "traces", "logs"]
     },
     {
       "id": "cart",
@@ -34,8 +34,8 @@
       "loki_service_label": "service_name",
       "loki_service_value": "cart",
       "dependencies": ["product-catalog", "currency"],
-      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
-      "signals": ["metrics", "traces", "logs"]
+      "metric_names": ["request_error_rate", "request_rate", "latency_p95"],
+      "telemetry_types": ["metrics", "traces", "logs"]
     },
     {
       "id": "ad",
@@ -46,8 +46,8 @@
       "loki_service_label": "service_name",
       "loki_service_value": "ad",
       "dependencies": [],
-      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
-      "signals": ["metrics", "traces", "logs"]
+      "metric_names": ["request_error_rate", "request_rate", "latency_p95"],
+      "telemetry_types": ["metrics", "traces", "logs"]
     },
     {
       "id": "email",
@@ -58,8 +58,8 @@
       "loki_service_label": "service_name",
       "loki_service_value": "email",
       "dependencies": [],
-      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
-      "signals": ["metrics", "traces", "logs"]
+      "metric_names": ["request_error_rate", "request_rate", "latency_p95"],
+      "telemetry_types": ["metrics", "traces", "logs"]
     },
     {
       "id": "shipping",
@@ -70,8 +70,8 @@
       "loki_service_label": "service_name",
       "loki_service_value": "shipping",
       "dependencies": [],
-      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
-      "signals": ["metrics", "traces", "logs"]
+      "metric_names": ["request_error_rate", "request_rate", "latency_p95"],
+      "telemetry_types": ["metrics", "traces", "logs"]
     },
     {
       "id": "product-catalog",
@@ -82,8 +82,8 @@
       "loki_service_label": "service_name",
       "loki_service_value": "product-catalog",
       "dependencies": [],
-      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
-      "signals": ["metrics", "traces", "logs"]
+      "metric_names": ["request_error_rate", "request_rate", "latency_p95"],
+      "telemetry_types": ["metrics", "traces", "logs"]
     },
     {
       "id": "currency",
@@ -94,8 +94,8 @@
       "loki_service_label": "service_name",
       "loki_service_value": "currency",
       "dependencies": [],
-      "metric_intents": ["request_error_rate", "request_rate", "latency_p95"],
-      "signals": ["metrics", "traces", "logs"]
+      "metric_names": ["request_error_rate", "request_rate", "latency_p95"],
+      "telemetry_types": ["metrics", "traces", "logs"]
     },
     {
       "id": "agent",
@@ -109,12 +109,12 @@
       "loki_service_label": "service_name",
       "loki_service_value": "agent",
       "dependencies": [],
-      "metric_intents": [
+      "metric_names": [
         "request_error_rate",
         "request_rate",
         "latency_p95"
       ],
-      "signals": [
+      "telemetry_types": [
         "metrics",
         "traces",
         "logs"
@@ -137,12 +137,12 @@
         "ad",
         "recommendation"
       ],
-      "metric_intents": [
+      "metric_names": [
         "request_error_rate",
         "request_rate",
         "latency_p95"
       ],
-      "signals": [
+      "telemetry_types": [
         "metrics",
         "traces",
         "logs"
@@ -160,12 +160,12 @@
       "loki_service_label": "service_name",
       "loki_service_value": "fraud-detection",
       "dependencies": [],
-      "metric_intents": [
+      "metric_names": [
         "request_error_rate",
         "request_rate",
         "latency_p95"
       ],
-      "signals": [
+      "telemetry_types": [
         "metrics",
         "traces",
         "logs"
@@ -185,12 +185,12 @@
       "dependencies": [
         "product-catalog"
       ],
-      "metric_intents": [
+      "metric_names": [
         "request_error_rate",
         "request_rate",
         "latency_p95"
       ],
-      "signals": [
+      "telemetry_types": [
         "metrics",
         "traces",
         "logs"

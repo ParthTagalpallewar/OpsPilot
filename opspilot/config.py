@@ -7,6 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
+# Per-investigation limits used by the worker and PostgreSQL reservations.
+# schema.sql also enforces the call ceilings in the database schema.
+INVESTIGATION_TIMEOUT_SECONDS = 180
+MAX_MCP_CALLS_PER_INVESTIGATION = 12
+MAX_MODEL_CALLS_PER_INVESTIGATION = 3
+
 
 @dataclass(frozen=True)
 class JobSettings:

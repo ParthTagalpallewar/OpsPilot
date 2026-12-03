@@ -18,10 +18,10 @@ def _utc_iso(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
 
-def _window(run: dict, prefix: str) -> tuple[str, str]:
+def _window(investigation: dict, prefix: str) -> tuple[str, str]:
     return (
-        _utc_iso(run[f"{prefix}_start"]),
-        _utc_iso(run[f"{prefix}_end"]),
+        _utc_iso(investigation[f"{prefix}_start"]),
+        _utc_iso(investigation[f"{prefix}_end"]),
     )
 
 
@@ -32,10 +32,12 @@ def _metric_value(record: dict) -> float | None:
     return float(value) if value is not None else None
 
 
-def _metric_evidence(run: dict, result: dict, catalog: ServiceCatalog) -> list[dict]:
+def _metric_evidence(
+    investigation: dict, result: dict, catalog: ServiceCatalog
+) -> list[dict]:
     service = catalog.get(result.get("service", ""))
     service_id = service.id if service else result.get("service", "unknown")
-    intent = result.get("intent", "unknown")
+    metric_name = result.get("metric_name", "unknown")
     records = []
     for raw in result.get("records", []):
         value = _metric_value(raw)
@@ -44,17 +46,17 @@ def _metric_evidence(run: dict, result: dict, catalog: ServiceCatalog) -> list[d
         if raw.get("status") == "unavailable":
             continue
         phase = raw.get("phase", "incident")
-        fallback_start, fallback_end = _window(run, phase)
+        fallback_start, fallback_end = _window(investigation, phase)
         records.append(
             {
                 **raw,
-                "id": raw.get("id") or f"ev_{service_id}_{intent}_{phase}",
+                "id": raw.get("id") or f"ev_{service_id}_{metric_name}_{phase}",
                 "type": "metric_observation",
-                "metric": intent,
+                "metric": metric_name,
                 "value": value,
                 "source": raw.get("source", "prometheus"),
                 "service": service_id,
-                "intent": intent,
+                "metric_name": metric_name,
                 "window_start": raw.get("window_start", fallback_start),
                 "window_end": raw.get("window_end", fallback_end),
                 "collected_at": raw.get("collected_at", datetime.now(UTC).isoformat()),
@@ -64,9 +66,13 @@ def _metric_evidence(run: dict, result: dict, catalog: ServiceCatalog) -> list[d
 
 
 def _trace_evidence(
-    run: dict, result: dict, catalog: ServiceCatalog, service_id: str, intent: str
+    investigation: dict,
+    result: dict,
+    catalog: ServiceCatalog,
+    service_id: str,
+    metric_name: str,
 ) -> list[dict]:
-    start, end = _window(run, "incident")
+    start, end = _window(investigation, "incident")
     collected = result.get("collected_at", datetime.now(UTC).isoformat())
     rows = []
     traces = result.get("traces", [])
@@ -79,7 +85,9 @@ def _trace_evidence(
         if span.get("service") == backend_name and span.get("duration_ms") is not None
     )
     longest = max(timed_spans, key=lambda pair: pair[0]["duration_ms"], default=None)
-    sample = {longest[0]["span_id"]} if intent == "latency_p95" and longest else set()
+    sample = (
+        {longest[0]["span_id"]} if metric_name == "latency_p95" and longest else set()
+    )
     for trace in traces:
         trace_id = trace.get("trace_id")
         if not trace_id:
@@ -96,7 +104,7 @@ def _trace_evidence(
                     "type": "trace_span",
                     "source": "jaeger",
                     "service": service,
-                    "intent": "search_traces",
+                    "operation_name": "search_traces",
                     "window_start": start,
                     "window_end": end,
                     "collected_at": collected,
@@ -115,8 +123,8 @@ def _trace_evidence(
     return rows
 
 
-def _log_evidence(run: dict, results: list[dict]) -> list[dict]:
-    start, end = _window(run, "incident")
+def _log_evidence(investigation: dict, results: list[dict]) -> list[dict]:
+    start, end = _window(investigation, "incident")
     evidence = {}
     for raw in results:
         message = redact_excerpt(str(raw.get("message") or ""))
@@ -128,7 +136,7 @@ def _log_evidence(run: dict, results: list[dict]) -> list[dict]:
             "type": "log_cluster",
             "source": raw.get("source", "loki"),
             "service": raw.get("service", "unknown"),
-            "intent": "search_logs",
+            "operation_name": "search_logs",
             "window_start": start,
             "window_end": end,
             "collected_at": raw.get("collected_at", datetime.now(UTC).isoformat()),
@@ -141,7 +149,7 @@ def _log_evidence(run: dict, results: list[dict]) -> list[dict]:
 
 
 def _comparison_observation(
-    metric_records: list[dict], service: str, intent: str
+    metric_records: list[dict], service: str, metric_name: str
 ) -> dict | None:
     by_phase = {record.get("phase"): record for record in metric_records}
     baseline, incident = by_phase.get("baseline"), by_phase.get("incident")
@@ -153,9 +161,9 @@ def _comparison_observation(
         "request_error_rate": "request error rate",
         "request_rate": "request rate",
         "latency_p95": "p95 latency",
-    }.get(intent, intent.replace("_", " "))
+    }.get(metric_name, metric_name.replace("_", " "))
     unit = incident.get("unit", "value")
-    if intent == "request_error_rate":
+    if metric_name == "request_error_rate":
         before_text, during_text = f"{before:g}%", f"{during:g}%"
         delta_text = f"{abs(delta):g} percentage points"
     else:
@@ -175,13 +183,13 @@ def _comparison_observation(
 
 def _observations(
     service: str,
-    intent: str,
+    metric_name: str,
     metric_rows: list[dict],
     trace_rows: list[dict],
     log_rows: list[dict],
 ) -> list[dict]:
     observations = []
-    metric = _comparison_observation(metric_rows, service, intent)
+    metric = _comparison_observation(metric_rows, service, metric_name)
     if metric:
         observations.append(metric)
     for row in trace_rows:
@@ -303,14 +311,18 @@ def _summary(observations: list[dict], limitations: list[str]) -> str:
 
 @instrument("report.build")
 def build_report(
-    run: dict, collection: dict, catalog: ServiceCatalog, *, with_runbooks: bool = True
+    investigation: dict,
+    collection: dict,
+    catalog: ServiceCatalog,
+    *,
+    with_runbooks: bool = True,
 ) -> tuple[dict, list[dict]]:
     """Create a report and the normalized evidence records it cites."""
     if collection.get("status") == "unsupported":
         return (
             {
                 "outcome": "unsupported",
-                "question": redact_excerpt(run["question"]),
+                "question": redact_excerpt(investigation["question"]),
                 "summary": collection["summary"],
                 "observations": [],
                 "limitations": [],
@@ -322,45 +334,65 @@ def build_report(
             [],
         )
 
-    service = catalog.get(collection["service"])
-    display_name = service.display_name if service else collection["service"]
-    metric_rows = _metric_evidence(run, collection["metrics"], catalog)
-    intent = collection.get("intent", "request_error_rate")
+    checks = collection.get("metric_checks")
+    if checks is None:
+        # Older callers supplied a single metric result separately.
+        checks = [
+            {
+                "service": collection["service"],
+                "metric_name": collection.get("metric_name", "request_error_rate"),
+                **collection["metrics"],
+            },
+            *collection.get("extra_metrics", []),
+        ]
+    primary = checks[0]
+    root_service = collection.get("root_service") or primary["service"]
+    service = catalog.get(primary["service"])
+    display_name = service.display_name if service else primary["service"]
+    metric_rows = _metric_evidence(investigation, primary, catalog)
+    metric_name = primary["metric_name"]
+    target = collection.get("trace_target", primary)
     trace_rows = _trace_evidence(
-        run, collection["traces"], catalog, collection["service"], intent
+        investigation,
+        collection["traces"],
+        catalog,
+        target["service"],
+        target["metric_name"],
     )
-    log_rows = _log_evidence(run, collection["logs"])
+    log_rows = _log_evidence(investigation, collection["logs"])
     change_search = collection.get(
         "change_search", {"status": "skipped", "changes": []}
     )
-    change_rows, changes = correlate_changes(
-        run,
-        collection["service"],
-        change_search["changes"],
-        metric_rows,
-        trace_rows,
-        log_rows,
-    )
-    all_evidence = metric_rows + trace_rows + log_rows + change_rows
+    additional_metric_rows = []
     observations = _observations(
         display_name,
-        intent,
+        metric_name,
         metric_rows,
         trace_rows,
         log_rows,
     )
-    for result in collection.get("extra_metrics", []):
-        rows = _metric_evidence(run, result, catalog)
-        all_evidence.extend(rows)
+    for result in checks[1:]:
+        rows = _metric_evidence(investigation, result, catalog)
+        additional_metric_rows.extend(rows)
         definition = catalog.get(result["service"])
         finding = _comparison_observation(
             rows,
             definition.display_name if definition else result["service"],
-            result["intent"],
+            result["metric_name"],
         )
         if finding:
             observations.append(finding)
-    hypotheses = _hypotheses(collection["service"], trace_rows, log_rows)
+    change_rows, changes = correlate_changes(
+        investigation,
+        change_search["changes"],
+        metric_rows + additional_metric_rows,
+        trace_rows,
+        log_rows,
+    )
+    all_evidence = (
+        metric_rows + trace_rows + log_rows + change_rows + additional_metric_rows
+    )
+    hypotheses = _hypotheses(root_service, trace_rows, log_rows)
     limitations = []
     issues = {item.get("source") for item in collection.get("source_issues", [])}
     timed_out = {
@@ -406,7 +438,7 @@ def build_report(
     elif issues & {"loki", "opensearch", "logs"} and not log_rows:
         limitations.append("application logs were unavailable")
     if (
-        collection["metrics"].get("status") == "ok"
+        primary.get("status") == "ok"
         and len({row.get("phase") for row in metric_rows}) == 1
     ):
         limitations.append(
@@ -415,7 +447,7 @@ def build_report(
 
     values = {row["phase"]: row["value"] for row in metric_rows}
     if (
-        collection.get("intent") == "request_error_rate"
+        metric_name == "request_error_rate"
         and set(values) == {"baseline", "incident"}
         and values["incident"] > values["baseline"]
         and not trace_rows
@@ -427,20 +459,20 @@ def build_report(
 
     report = {
         "outcome": "completed",
-        "question": redact_excerpt(run["question"]),
-        "service": collection["service"],
-        "anchor_at": _utc_iso(run["anchor_at"]),
-        "baseline": list(_window(run, "baseline")),
-        "incident": list(_window(run, "incident")),
+        "question": redact_excerpt(investigation["question"]),
+        "service": root_service,
+        "metric_checks": checks,
+        "trace_target": collection.get("trace_target"),
+        "anchor_at": _utc_iso(investigation["anchor_at"]),
+        "baseline": list(_window(investigation, "baseline")),
+        "incident": list(_window(investigation, "incident")),
         "summary": _summary(observations, limitations)
         if observations or not changes
         else changes[0]["statement"],
         "changes": changes,
         "change_search_status": change_search["status"],
         "trace_search": collection.get("trace_search"),
-        "affected_services": rank_affected_services(
-            collection["service"], all_evidence
-        ),
+        "affected_services": rank_affected_services(root_service, all_evidence),
         "observations": observations,
         "hypotheses": hypotheses,
         "limitations": limitations,
