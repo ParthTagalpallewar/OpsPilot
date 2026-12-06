@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -83,8 +83,8 @@ class InvestigationStore:
                 (id, requester, idempotency_key, input_fingerprint, question,
                  received_at, anchor_at, anchor_source, requested_start, requested_end,
                  incident_start, incident_end, baseline_start, baseline_end,
-                 ingestion_lag_seconds, status, root_investigation_id, revision)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'queued',%s,1)
+                 ingestion_lag_seconds, status)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'queued')
                 ON CONFLICT (requester,idempotency_key) DO NOTHING RETURNING *""",
                 self._run_values(
                     run_id,
@@ -141,7 +141,6 @@ class InvestigationStore:
             window.baseline_start,
             window.baseline_end,
             window.ingestion_lag_seconds,
-            run_id,
         )
 
     def _insert_job_event(
@@ -215,9 +214,6 @@ class InvestigationStore:
             "baseline_end",
             "ingestion_lag_seconds",
             "received_at",
-            "parent_investigation_id",
-            "root_investigation_id",
-            "revision",
         )
         result = {key: row[key] for key in fields if key in row}
         result["investigation_id"] = str(result.pop("id"))
@@ -920,175 +916,6 @@ class InvestigationStore:
             )
             return self._public(investigation) | {"status": status.value}
 
-    def create_revision(
-        self,
-        parent_id: str,
-        requester: str,
-        key: str,
-        window: ResolvedWindow,
-    ) -> tuple[dict, bool]:
-        """Queue a new investigation for the same question with a new time window.
-
-        The chat's "Create linked investigation" button sends a POST to
-        /v1/investigations/{investigation_id}/revisions. The API's
-        revise_window() handler validates the selected times, builds the
-        incident and baseline windows, and calls this method to save them.
-
-        Verify that the requester owns the parent run. Give the new run its own ID
-        and link it to the parent and the first run in the chain. Lock the first
-        run's job so concurrent requests take turns assigning revision numbers.
-
-        Cancel earlier jobs in the chain that are waiting. Ask running jobs to
-        stop. Save the new run, its job, and the cancellation changes together,
-        then notify the worker when the transaction commits.
-
-        Return the investigation and True when a new run is created. If the same
-        submission key and input are retried, return the existing run and False.
-        """
-        normalized = json.dumps(
-            {
-                "parent_id": parent_id,
-                "start": window.incident_start.isoformat(),
-                "end": window.incident_end.isoformat(),
-            },
-            sort_keys=True,
-        )
-        fingerprint = hashlib.sha256(normalized.encode()).hexdigest()
-        new_id = uuid4()
-        with self._connect(row_factory=dict_row) as conn:
-            parent = conn.execute(
-                "SELECT * FROM investigation_runs WHERE id=%s", (parent_id,)
-            ).fetchone()
-            if not parent or parent["requester"] != requester:
-                raise RunNotFound
-            existing = conn.execute(
-                """SELECT * FROM investigation_runs
-                WHERE requester=%s AND idempotency_key=%s""",
-                (requester, key),
-            ).fetchone()
-            if existing:
-                if existing["input_fingerprint"] != fingerprint:
-                    raise IdempotencyConflict
-                return self._public(existing), False
-            root_id = parent["root_investigation_id"] or parent["id"]
-            # Serialize all revisions in this investigation chain using the root
-            # job. Lock jobs before run rows everywhere to avoid deadlocks with
-            # worker completion and cancellation transactions.
-            root_job = conn.execute(
-                """SELECT investigation_id FROM investigation_jobs
-                WHERE investigation_id=%s FOR UPDATE""",
-                (root_id,),
-            ).fetchone()
-            if not root_job:
-                raise RunNotFound
-            active_jobs = conn.execute(
-                """SELECT j.investigation_id,j.status,j.attempt
-                FROM investigation_jobs j
-                JOIN investigation_runs r ON r.id=j.investigation_id
-                WHERE r.root_investigation_id=%s
-                  AND j.status IN ('ready','retryable','running')
-                ORDER BY j.investigation_id FOR UPDATE OF j""",
-                (root_id,),
-            ).fetchall()
-            if not conn.execute(
-                "SELECT id FROM investigation_runs WHERE id=%s FOR UPDATE", (root_id,)
-            ).fetchone():
-                raise RunNotFound
-            parent = conn.execute(
-                "SELECT * FROM investigation_runs WHERE id=%s FOR UPDATE", (parent_id,)
-            ).fetchone()
-            revision_row = conn.execute(
-                """SELECT COALESCE(MAX(revision),1)+1
-                FROM investigation_runs WHERE root_investigation_id=%s""",
-                (root_id,),
-            ).fetchone()
-            revision = next(iter(revision_row.values()))
-            received = datetime.now(UTC)
-            row = conn.execute(
-                """INSERT INTO investigation_runs
-                (id,requester,idempotency_key,input_fingerprint,question,received_at,
-                 anchor_at,anchor_source,requested_start,requested_end,incident_start,
-                 incident_end,baseline_start,baseline_end,ingestion_lag_seconds,status,
-                 parent_investigation_id,root_investigation_id,revision)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,'explicit_time',%s,%s,%s,%s,%s,%s,%s,
-                        'queued',%s,%s,%s)
-                ON CONFLICT (requester,idempotency_key) DO NOTHING RETURNING *""",
-                (
-                    new_id,
-                    requester,
-                    key,
-                    fingerprint,
-                    parent["question"],
-                    received,
-                    window.anchor_at,
-                    window.requested_start,
-                    window.requested_end,
-                    window.incident_start,
-                    window.incident_end,
-                    window.baseline_start,
-                    window.baseline_end,
-                    window.ingestion_lag_seconds,
-                    parent_id,
-                    root_id,
-                    revision,
-                ),
-            ).fetchone()
-            if row is None:
-                existing = conn.execute(
-                    """SELECT * FROM investigation_runs
-                    WHERE requester=%s AND idempotency_key=%s""",
-                    (requester, key),
-                ).fetchone()
-                if not existing or existing["input_fingerprint"] != fingerprint:
-                    raise IdempotencyConflict
-                return self._public(existing), False
-            self._insert_job_event(
-                conn,
-                new_id,
-                InvestigationStatus.QUEUED,
-                "queued",
-                f"Window revision {revision} queued.",
-                metadata={"parent_investigation_id": parent_id, "revision": revision},
-            )
-            for active_job in active_jobs:
-                active_id = active_job["investigation_id"]
-                if active_job["status"] in (JobState.READY, JobState.RETRYABLE):
-                    status = InvestigationStatus.CANCELLED
-                    conn.execute(
-                        """UPDATE investigation_jobs
-                        SET status='cancelled',finished_at=now()
-                        WHERE investigation_id=%s""",
-                        (active_id,),
-                    )
-                    conn.execute(
-                        "UPDATE investigation_runs SET status='cancelled' WHERE id=%s",
-                        (active_id,),
-                    )
-                else:
-                    status = InvestigationStatus.CANCEL_REQUESTED
-                    conn.execute(
-                        """UPDATE investigation_jobs SET status='cancel_requested',
-                            cancel_requested_at=now() WHERE investigation_id=%s""",
-                        (active_id,),
-                    )
-                    conn.execute(
-                        """UPDATE investigation_runs SET status='cancel_requested',
-                            cancel_requested_at=now() WHERE id=%s""",
-                        (active_id,),
-                    )
-                self._append_event(
-                    conn,
-                    active_id,
-                    status,
-                    status.value,
-                    "Superseded by a newer time-window revision.",
-                    ProgressStage.CANCEL,
-                    active_job["attempt"],
-                    {"replacement_investigation_id": str(new_id)},
-                )
-            conn.execute("SELECT pg_notify('opspilot_jobs', %s)", (str(new_id),))
-            return self._public(row), True
-
     def owns_run(self, run_id: str, principal: str) -> bool:
         with self._connect() as conn:
             return (
@@ -1132,19 +959,6 @@ class InvestigationStore:
                 (run_id,),
             ).fetchall()
             public["evidence"] = [item["payload"] for item in evidence]
-            children = conn.execute(
-                """SELECT id,revision,status FROM investigation_runs
-                WHERE root_investigation_id=%s ORDER BY revision""",
-                (row["root_investigation_id"],),
-            ).fetchall()
-            public["revisions"] = [
-                {
-                    "investigation_id": str(item["id"]),
-                    "revision": item["revision"],
-                    "status": item["status"],
-                }
-                for item in children
-            ]
             return public
 
     def get_status(self, run_id: str) -> str | None:
@@ -1181,7 +995,3 @@ class IdempotencyConflict(Exception):
 
 class LostClaim(Exception):
     """The worker no longer owns a valid, unexpired job lease."""
-
-
-class RunNotFound(Exception):
-    """The requested investigation does not exist."""

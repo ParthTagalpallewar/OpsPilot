@@ -20,16 +20,16 @@ CREATE TABLE IF NOT EXISTS investigation_runs (
     status TEXT NOT NULL CHECK (status IN ('queued','running','retrying','cancel_requested','completed','failed','cancelled')),
     report JSONB,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    parent_investigation_id UUID REFERENCES investigation_runs(id),
-    root_investigation_id UUID NOT NULL REFERENCES investigation_runs(id),
-    revision INTEGER NOT NULL CHECK (revision >= 1),
     cancel_requested_at TIMESTAMPTZ,
     UNIQUE (requester, idempotency_key)
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS investigation_runs_root_revision
-    ON investigation_runs (root_investigation_id, revision);
-CREATE INDEX IF NOT EXISTS investigation_runs_parent ON investigation_runs (parent_investigation_id);
+
+-- Upgrade existing installations in place. Each saved run keeps its ID and job.
+ALTER TABLE investigation_runs
+    DROP COLUMN IF EXISTS parent_investigation_id,
+    DROP COLUMN IF EXISTS root_investigation_id,
+    DROP COLUMN IF EXISTS revision;
 
 CREATE TABLE IF NOT EXISTS investigation_jobs (
     investigation_id UUID PRIMARY KEY REFERENCES investigation_runs(id) ON DELETE CASCADE,
@@ -94,3 +94,14 @@ CREATE TABLE IF NOT EXISTS run_evidence (
 -- Fail during startup if an existing database predates the current schema.
 SELECT planning_deadline, model_cost_usd FROM investigation_jobs LIMIT 0;
 SELECT operation_name FROM run_evidence LIMIT 0;
+
+-- Publish all runbook vectors together; different worker versions can coexist.
+CREATE TABLE IF NOT EXISTS runbook_embedding_indexes (
+    model TEXT NOT NULL,
+    model_revision TEXT NOT NULL,
+    catalog_sha256 TEXT NOT NULL,
+    catalog_version INTEGER NOT NULL CHECK (catalog_version >= 1),
+    vectors JSONB NOT NULL CHECK (jsonb_typeof(vectors) = 'object'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (model, model_revision, catalog_sha256)
+);

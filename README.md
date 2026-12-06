@@ -19,6 +19,23 @@ Metrics → no trace target ─────────────────�
 
 For example, **“Compare latency and error rate for payment and shipping”** produces four metric checks. If payment errors increase and that is the first qualifying check, the worker searches payment traces. The report still includes shipping’s measurements. The changes step searches for recent feature flag changes when the tool is available. [Selection rules](opspilot/apps/worker/planner.py) · [Collection graph](opspilot/apps/worker/orchestrator.py)
 
+## How suggested checks are chosen
+
+Each suggestion cites a runbook passage and the telemetry that supports it. The worker filters passages by service and symptom, then ranks eligible log-based guides using exact error terms and local semantic search. A shared guide can apply to any service. The question can refine a match after the linked log supports it.
+
+### Enable local embeddings
+
+From the repository root, configure the same PostgreSQL connection as the worker, then prepare the shared index once:
+
+```bash
+uv sync --locked --extra postgres --extra embeddings
+.venv/bin/python -m opspilot.apps.worker.runbook_embeddings
+```
+
+Restart the worker after setup or catalog edits. Preparation downloads a pinned, quantized BGE-small English model and saves one 384-dimensional vector per guide. The worker embeds the linked log locally and compares it to stored vectors using cosine similarity. Exact error codes have priority. A semantic-only candidate needs a log score of at least 0.70; close competing candidates with equal keyword support (within 0.04 in the final score) fall back to the general guide where available. These are initial thresholds for this small catalog.
+
+PostgreSQL stores all vectors for a catalog in one row in `runbook_embedding_indexes`. Its key includes the model, model revision and catalog hash. Preparation publishes the whole row in one transaction, so workers see a complete index. Each worker caches its matching index in memory and needs the embeddings extra and pinned model weights in its local Hugging Face cache. Provision the model on each host or mount the model cache. Only the preparation command downloads weights. Workers fall back to text search when the index or encoder is unavailable and retry after 30 seconds. [Search logic](opspilot/apps/worker/runbooks.py) · [Catalog](opspilot/runbooks.json)
+
 ## Where the data comes from
 
 | Question | MCP tool | Source and result |
@@ -59,7 +76,7 @@ docker compose -f infra/docker/docker-compose.yml up -d --no-build
 docker compose -f infra/docker/docker-compose.yml ps
 ```
 
-The API, worker, and MCP service share the application image. The API and worker initialize the four application tables from [schema.sql](opspilot/schema.sql).
+The API, worker, and MCP service share the application image. Use **New investigation** in the chat to submit another question or investigate a different time. Each submission has its own investigation ID. The API and worker initialize the application tables from [schema.sql](opspilot/schema.sql).
 
 **4. Open the chat.** Go to [the Compose chat page](http://127.0.0.1:8000/chat), enter the shared development password defined in [auth.py](opspilot/apps/api/auth.py), and click **Apply password**. Ask about a service and time period for which the demo has generated traffic. Open an evidence item in the finished report to inspect the underlying measurement, span, or log.
 
@@ -101,13 +118,12 @@ A successful submission returns `202 Accepted`, an investigation ID, and the res
 | Follow progress | `GET /v1/investigations/{id}/events` |
 | Inspect cited evidence | `GET /v1/investigations/{id}/evidence/{evidence_id}` |
 | Request cancellation | `POST /v1/investigations/{id}/cancel` |
-| Investigate a revised time window | `POST /v1/investigations/{id}/revisions` with an idempotency key and timezone-aware `window_start` and `window_end` |
 
 ## Limits and recovery
 
 Each investigation has a 180-second planning deadline, up to 12 MCP tool calls, and up to 3 model calls. If a limit is reached, the worker can report the evidence already collected. A worker renews its claim with a heartbeat. If it crashes and another attempt is allowed, a replacement worker starts collection again with the saved windows, remaining calls, and original deadline. LangGraph state lives in memory during each attempt. [Limits](opspilot/config.py) · [Recovery rules](Documentation/database-and-states.md)
 
-## Verify changes
+## Optional developer checks
 
 ```bash
 uv sync --locked --extra postgres
@@ -116,6 +132,12 @@ uv run --extra postgres python -m evaluations.runner
 ```
 
 The evaluation runner starts a temporary local MCP server and checks investigation outcomes against fixtures. To compare reports with and without runbook suggestions, add `--shadow --candidate runbooks` to the evaluation command.
+
+After preparing the local embeddings index, developers can check runbook retrieval separately:
+
+```bash
+.venv/bin/python -m evaluations.runbook_retrieval
+```
 
 ## Further reading
 

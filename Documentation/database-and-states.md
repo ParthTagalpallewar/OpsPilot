@@ -2,7 +2,7 @@
 
 Follow one question through PostgreSQL. You click **Investigate** and ask **“Why did checkout fail?”** The API saves the question, a worker picks it up, and the browser reads the progress and report.
 
-## The four tables
+## The database tables
 
 | Table | What one row means | What to look at first |
 |---|---|---|
@@ -10,6 +10,7 @@ Follow one question through PostgreSQL. You click **Investigate** and ask **“W
 | `investigation_jobs` | One job for an investigation. The worker uses this row to find work, claim it, and record whether it should retry. | `investigation_id`, `status`, `attempt`, `available_at`, `claimed_by`, and `lease_expires_at` |
 | `run_events` | One entry in the progress history, such as “Request saved” or “A worker started this investigation.” | `sequence`, `status`, `event_type`, `stage`, and `message` |
 | `run_evidence` | One saved piece of evidence the user can open from the report. | `investigation_id`, `evidence_id`, `source`, the time window, and `payload` |
+| `runbook_embedding_indexes` | One shared, versioned set of runbook vectors. Workers load the entry matching their model and catalog. | `model_revision`, `catalog_sha256`, `vectors` |
 
 The run's `id` is the `investigation_id` in the job, event, and evidence tables. The same ID lets you follow your question across all four tables. [Database schema](../opspilot/schema.sql)
 
@@ -20,7 +21,7 @@ erDiagram
     investigation_runs ||--o{ run_evidence : "has evidence records"
 ```
 
-A time-window revision creates a new run with its own job, events, and evidence. Its `parent_investigation_id` points to the run it revises. Its `root_investigation_id` points to the first run in the chain. [Revision code](../opspilot/investigations.py#L802)
+Each investigation stores one question. Starting another investigation creates a separate job and event history.
 
 ---
 
@@ -52,9 +53,6 @@ One row stores the question, its time windows, and its eventual answer.
 | `status` | TEXT | The overall run state, such as `queued`, `running`, or `completed`. |
 | `report` | JSONB | The saved report or failure details. It can be empty while the job runs. |
 | `created_at` | TIMESTAMPTZ | When PostgreSQL created the row. |
-| `parent_investigation_id` | UUID | The run this revision was made from. Empty on the original run. |
-| `root_investigation_id` | UUID | The first run in the revision chain. The original run points to itself. |
-| `revision` | INTEGER | The run's number in its revision chain, starting at 1. |
 | `cancel_requested_at` | TIMESTAMPTZ | When cancellation was requested for an active run, when recorded. |
 
 ### `investigation_jobs`
@@ -225,7 +223,7 @@ These are the values in `investigation_runs.status`. This is the overall state t
 
 ```mermaid
 stateDiagram-v2
-    [*] --> queued: Request or revision saved
+    [*] --> queued: Request saved
     queued --> running: Worker claims the job
     running --> completed: Report saved
     running --> retrying: Retry scheduled
@@ -251,7 +249,7 @@ An event is a history entry. Its **`status`** tells you the run's state at that 
 
 | `event_type` | `status` on the event | When it appears |
 |---|---|---|
-| `queued` | `queued` | A new investigation or revision is saved. |
+| `queued` | `queued` | A new investigation is saved. |
 | `claimed` | `running` | A worker starts a new job or a scheduled retry. |
 | `recovered` | `running` | A worker takes over a job whose lease expired. |
 | `stage` | `running` | The worker reports a step such as `plan`, `metrics`, `traces`, `logs`, or `report`. |

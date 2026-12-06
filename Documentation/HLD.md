@@ -31,7 +31,7 @@ The report should make the chosen time window visible, cite the evidence behind 
 | OpenTelemetry SDKs | Instrument application operations and produce traces, metrics, and logs. | Long-term storage or incident diagnosis. |
 | OpenTelemetry Collector | Receive, process, and export telemetry to configured backends. | Choosing which service an investigation should inspect. |
 | Telemetry backends | Store/query their signal types, such as metrics, traces, logs, and change events. | Deciding the incident's root cause. |
-| Chat UI | Accept the question and optional time, display progress, show the selected window, let the user edit it, and present the report. | Calling telemetry backends directly or making diagnosis decisions. |
+| Chat UI | Accept the question and optional time, display progress, show the selected window, and present the report. | Calling telemetry backends directly or making diagnosis decisions. |
 | Investigation API | Validate and persist the request, resolve its time window, enqueue work, and expose status/results. | Performing long-running telemetry analysis in the request itself. |
 | PostgreSQL | Durably store investigation requests, state, progress, evidence references, reports, and queued jobs. | Acting as a telemetry query engine. |
 | PostgreSQL job queue | A jobs table in the same PostgreSQL database, claimed by workers using row locks. The same queue implementation is used in development and production. | Starting a worker process by itself or storing telemetry. |
@@ -108,7 +108,7 @@ The question can mention a service or time in ordinary language. Those details a
 
 The **anchor time** is the point in time the question is about. The **window** is the interval of telemetry the system searches. A point in time alone does not say how far before or after to query.
 
-The API resolves time before it enqueues the work, so time parsing must not depend on the worker's LLM call. Use a deterministic parser for explicit absolute times and common relative phrases such as “20 minutes ago.” If the time is ambiguous or cannot be parsed, use the request-time default and show it clearly for confirmation/editing. Do not put an LLM on the API request path just to parse time.
+The API resolves time before it enqueues the work, so time parsing must not depend on the worker's LLM call. Use a deterministic parser for explicit absolute times and common relative phrases such as “20 minutes ago.” If the time is ambiguous or cannot be parsed, use the request-time default and show it clearly in the investigation details. Do not put an LLM on the API request path just to parse time.
 
 Recommended initial behavior:
 
@@ -116,10 +116,10 @@ Recommended initial behavior:
 2. If the user gives one timestamp, use it as the anchor and build the default search interval around it.
 3. If no time is given, use the request-received timestamp as the anchor.
 4. For the initial default, search from 15 minutes before the anchor through 5 minutes after it, but never query beyond the latest data expected to be available. Compute that limit as request time minus a configurable ingestion-lag allowance, based on scrape interval and Collector batching. Keep both durations configurable.
-5. Show the resolved window and any ingestion-lag clamp in the chat, and allow the user to edit it.
+5. Show the resolved window and any ingestion-lag clamp in the chat.
 6. For anomaly comparison, automatically add an equal-length baseline window immediately before the incident window. A same-time-yesterday comparison can be optional when enough history exists.
 
-The request-received time is saved so retries do not silently shift the investigation to a later “current” time. A run is identified by its question and immutable window: editing the window creates a new linked run and requests cancellation of the old run if it is still active. This preserves an audit trail and prevents a report from changing its time basis mid-investigation.
+The request-received time is saved so retries do not silently shift the investigation to a later “current” time. Each investigation keeps its question and time window. To investigate another question or time, start a new investigation. This preserves an audit trail and prevents a report from changing its time basis mid-investigation.
 
 All stored times should include an explicit timezone or use UTC consistently. The UI should display the timezone so that “10:30” is not ambiguous.
 
@@ -135,7 +135,6 @@ It should contain at least:
 - Resolved anchor time and selected search window.
 - Baseline window and any optional historical comparison window.
 - Ingestion-lag allowance and queryable-through timestamp used to clamp the window.
-- Parent/run revision IDs when a user edits the question or window.
 - Current status and progress events.
 - Planner's structured plan and its version.
 - Current state-machine round and detected anomalies/candidate services.
@@ -154,7 +153,6 @@ Do not use state as a place to store every raw log line or an unbounded trace re
 - Presents a chat-style question field and optional time/range input.
 - Sends only the question and optional time to the API.
 - Shows the resolved investigation window before or while work runs.
-- Lets the user edit that window.
 - Shows progress and the saved report with evidence references.
 - Makes it clear when the report has partial evidence or no useful data from a source.
 
@@ -167,9 +165,9 @@ The UI should not require telemetry knowledge from the user. A user may include 
 - Parses supported time expressions deterministically, resolves the anchor, clamps the end of the window to the latest queryable timestamp, and saves both incident and baseline windows.
 - Creates the investigation record and durable job row together in one transaction.
 - Returns an investigation ID and status that the UI can use to follow progress.
-- Offers endpoints or a stream for status, window edits, and the final report.
+- Offers endpoints or a stream for status and the final report.
 
-The request path does not call an LLM. If the time expression is unclear, the API uses the request-time default, returns the resolved window, and lets the user edit it. The API writes the investigation and its queue row in one PostgreSQL transaction, so a saved request cannot be left without a job. PostgreSQL remains the authoritative record for the investigation and its work status.
+The request path does not call an LLM. If the time expression is unclear, the API uses the request-time default, returns the resolved window. The API writes the investigation and its queue row in one PostgreSQL transaction, so a saved request cannot be left without a job. PostgreSQL remains the authoritative record for the investigation and its work status.
 
 ### 3. PostgreSQL
 
@@ -369,7 +367,7 @@ Example question: “Why did checkout fail?” No time is supplied. Assume the r
 
 1. The UI sends the question. The API records request-received time `10:30 UTC`.
 2. The API resolves the default window, initially `10:15–10:35 UTC`, then clamps its end to `10:28 UTC`. It saves the actual window `10:15–10:28 UTC` and an equal-length baseline immediately before it, `10:02–10:15 UTC`.
-3. The UI displays the actual window, baseline, and ingestion-lag clamp and lets the user edit the incident window.
+3. The UI displays the actual window, baseline, and ingestion-lag clamp.
 4. A worker claims the PostgreSQL job row and loads the saved investigation.
 5. Deterministic triage queries standard golden signals for candidate services and their dependencies, comparing incident and baseline windows.
 6. The planner receives the question, compact catalog, reduced triage findings, and tool limits. It proposes validated drill-downs, such as error traces and matching logs.
@@ -460,7 +458,7 @@ An on-call investigation tool is likely to handle a modest number of concurrent 
 2. **Evaluation and safety:** expand scenario fixtures; add citation/schema verification, negative cases, and baseline metrics.
 3. **LLM planning:** add structured planning, catalog validation, evidence-informed bounded drill-downs, and tool/LLM limits.
 4. **Logs and changes:** add log search and structured flag-change logs through the existing backend; add a flagd watcher only if upstream lacks the signal.
-5. **Reliability and scale:** harden PostgreSQL job leases, heartbeat renewal, retries/dead-letter state, immutable run revisions, SSE or polling progress, and worker horizontal scaling. These boundaries exist from the first slice; this stage improves them rather than changing the queue or process topology.
+5. **Reliability and scale:** harden PostgreSQL job leases, heartbeat renewal, retries/dead-letter state, SSE or polling progress, and worker horizontal scaling. These boundaries exist from the first slice; this stage improves them rather than changing the queue or process topology.
 6. **Polish:** self-tracing, measured evaluation results in the README, a concurrency test with controlled backends, and a short reproducible demo.
 
 ## Resume framing
@@ -478,12 +476,12 @@ Describe the system as a **bounded, evidence-grounded investigation workflow**. 
 - Time windows, metrics queries, trace/log correlation, and change-event analysis.
 - Evidence reduction, citations, partial coverage, and cautious diagnosis.
 - LLM tool limits, context minimization, and cost-aware deterministic processing.
-- Chat UI progress, editable parameters, and report visualization.
+- Chat UI progress, investigation details, and report visualization.
 - Independent service deployment and horizontal worker scaling.
 
 ## Summary
 
-The target project is a chat-driven, evidence-first investigation system. The engineer supplies a question and optionally a time; no service, trace ID, or query syntax is required. The API parses supported time expressions without an LLM, defaults to request time when time is missing or unclear, clamps the query end for ingestion lag, creates an incident window and equal-length baseline, then shows the resolved window for editing. Each question/window pair is an immutable run; an edit creates a linked run.
+The target project is a chat-driven, evidence-first investigation system. The engineer supplies a question and optionally a time; no service, trace ID, or query syntax is required. The API parses supported time expressions without an LLM, defaults to request time when time is missing or unclear, clamps the query end for ingestion lag, creates an incident window and equal-length baseline, then shows the resolved window. Each new question starts an independent investigation.
 
 The worker runs a persisted, bounded state machine. Deterministic triage checks golden signals and baselines; the LLM selects validated follow-up checks from a catalog when language understanding is useful. A standalone MCP server provides typed, read-only queries over existing Prometheus, Jaeger, and log backends. Code reduces and correlates evidence, validates citations, and builds the report. A maximum of three LLM calls per investigation is an initial configurable assumption; deterministic work does not consume a model call. PostgreSQL is both the investigation store and the queue in every environment; workers use row claims plus `LISTEN`/`NOTIFY` and a 60-second fallback check.
 

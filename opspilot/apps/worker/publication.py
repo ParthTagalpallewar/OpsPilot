@@ -1,7 +1,7 @@
 """Enforce evidence boundaries before an investigation report is published."""
 
 from opspilot.apps.worker.ranking import rank_affected_services
-from opspilot.apps.worker.runbooks import CATALOG, evidence_signals
+from opspilot.apps.worker.runbooks import CATALOG, evidence_signals, matching_log
 
 TELEMETRY = {
     "metric_observation": {"prometheus"},
@@ -76,12 +76,15 @@ def _validate_advice(claim: dict, rows: list[dict]) -> None:
         raise ReportGuardRejected("Advice requires one explicit runbook citation")
     book = books[0]
     entry = RUNBOOKS.get(book.get("runbook_id"))
+    expected_id = f"ev_runbook_{book.get('runbook_id')}_v{CATALOG.version}"
+    if entry and entry.service == "*":
+        expected_id += f"_{book.get('service')}"
     if (
         entry is None
-        or book["id"] != f"ev_runbook_{entry.id}_v{CATALOG.version}"
+        or book["id"] != expected_id
         or book.get("source") != "runbook"
         or book.get("runbook_version") != CATALOG.version
-        or book.get("service") != entry.service
+        or entry.service not in (book.get("service"), "*")
         or book.get("symptom") != entry.symptom
         or book.get("excerpt") != entry.check
         or claim.get("statement") != entry.check
@@ -92,9 +95,19 @@ def _validate_advice(claim: dict, rows: list[dict]) -> None:
         row.get("source") not in TELEMETRY.get(row.get("type"), ()) for row in telemetry
     ):
         raise ReportGuardRejected("Advice has an invalid telemetry citation")
+    if entry.needs_log:
+        spans = [row for row in telemetry if row.get("type") == "trace_span"]
+        logs = [row for row in telemetry if row.get("type") == "log_cluster"]
+        if len(telemetry) != 2 or len(spans) != 1 or len(logs) != 1:
+            raise ReportGuardRejected(
+                "Specific advice requires a span and matching log"
+            )
+        if not matching_log(entry, spans[0], logs[0]):
+            raise ReportGuardRejected("Advice has no matching log context")
+        telemetry = spans
     ids = {row["id"] for row in telemetry}
     if not any(
-        signal.service == entry.service
+        signal.service == book.get("service")
         and signal.symptom == entry.symptom
         and set(signal.citations) == ids
         for signal in evidence_signals(telemetry)

@@ -31,16 +31,15 @@ The implementation order is deliberate: build and independently verify the first
 
 ## Phase 2 — Make investigation state recoverable
 
-**Status: implemented on phase_2; recovery, retries, leases, cancellation, durable events, and linked revisions were manually verified against disposable PostgreSQL.**
+**Status: implemented on phase_2; recovery, retries, leases, cancellation, and durable events were manually verified against disposable PostgreSQL.**
 
-**Depends on Phase 1. Outcome.** Multiple workers can process different investigations while users follow progress and revise the time window.
+**Depends on Phase 1. Outcome.** Multiple workers can process different investigations while users follow progress.
 
 - Persist state transitions, progress events, attempt counts, retry eligibility and claim ownership. Renew leases during slow operations. Require a valid claim to publish the final result.
 - Handle duplicate submissions with idempotency keys. Retry transient failures with bounded backoff and retain exhausted jobs for inspection. Save terminal status and report together.
 - Reconnect the notification listener safely, drain ready work before sleeping, and recover expired claims. Serve progress from durable events with a reconnect cursor.
-- Add window editing in chat. Keep each earlier window immutable, create a linked run, and cancel older active runs in the investigation chain.
 
-**Exit demonstration.** Kill a worker after it claims a job, recover it with a second worker, and confirm that only one terminal report is visible. Disconnect and reconnect the browser. Edit the incident window and verify that both runs retain their own evidence boundaries.
+**Exit demonstration.** Kill a worker after it claims a job, recover it with a second worker, and confirm that only one terminal report is visible. Disconnect and reconnect the browser. Start a new investigation and verify that each run retains its own evidence.
 
 ## Phase 3 — Investigate across services and signals
 
@@ -103,7 +102,7 @@ The implementation order is deliberate: build and independently verify the first
 
 - Package and pin application images and database migrations. Document configuration, credentials, read-only telemetry access, health checks, backup/restore, upgrade, and rollback. Link the separate Demo deployment instructions and compatible version.
 - Exercise the production topology in staging with the same queue, listener, MCP server and telemetry adapters. Verify authorization for submission and access to reports and evidence. Confirm that scaling worker replicas requires no application changes.
-- Run the user journey from a fresh browser with live Demo traffic. Trigger a controlled fault, ask a question without a time, inspect and edit the chosen window, follow progress, and verify the final citations against telemetry and the flag-change log.
+- Run the user journey from a fresh browser with live Demo traffic. Trigger a controlled fault, ask a question without a time, inspect the chosen window, follow progress, and verify the final citations against telemetry and the flag-change log.
 - Record the release version, evaluation results, known limitations and recovery drill. Confirm a healthy investigation can finish without inventing a cause and a saved report survives restarting the application.
 
 **Release gate.** Ship when the live demonstration, recovery drill, and agreed evaluation thresholds pass on the release candidate. A completed investigation must answer the question or explain what the available evidence supports, even when a source is unavailable.
@@ -150,13 +149,13 @@ Use the seven delivery phases above as release milestones. The sixteen steps bel
 
 **Check.** Pause worker A until its lease expires. Let B finish the same job, then resume A. Verify one authoritative report. Also submit during a listener disconnect and observe recovery through the durable jobs table.
 
-### Phase 2, step 5 — Make progress and edits survive refresh
+### Phase 2, step 5 — Make progress survive refresh
 
 1. Give each progress event a cursor. Expose a status endpoint and a resumable event stream. The browser loads the saved status on refresh and resumes after its last event.
 2. Display meaningful steps such as collecting metrics, correlating evidence, and writing the report. Exclude raw prompts and credentials from progress messages.
-3. Treat a window edit as a new investigation linked to the original. Request cancellation of the active run and check for cancellation between tool calls. Preserve the earlier run's window and evidence.
+3. Allow explicit cancellation of an investigation and check for cancellation between tool calls.
 
-**Check.** Refresh while collection is running, then edit the window. Open both IDs and verify their timelines, windows and terminal states independently.
+**Check.** Refresh while collection is running, then start another investigation. Open both IDs and verify their timelines, windows and terminal states independently.
 
 ### Phase 3, step 6 — Build the catalog and telemetry contracts
 
@@ -249,10 +248,10 @@ For “Why did checkout fail?”, use a deterministic follow-up rule: if metrics
 ### Phase 7, step 16 — Accept the complete product
 
 1. From a fresh browser, enable a controlled Demo fault, submit an ordinary question with no service or trace ID, watch progress and inspect the cited result.
-2. Follow the flag-change citation to the Demo log and the impact citation to a separate telemetry source. Edit the window to a healthy period and verify the conclusion changes appropriately.
+2. Follow the flag-change citation to the Demo log and the impact citation to a separate telemetry source. Start a new investigation for a healthy period and verify the conclusion changes appropriately.
 3. Repeat with one unavailable source. Capture the report, evaluation results, release versions, configuration and measured limitations in the release record. Verify the recovery drill and release gates above.
 
-**Complete application.** An operator can submit, follow, revise and verify an investigation, and a second engineer can deploy, diagnose and recover the system using the documented versions and procedures.
+**Complete application.** An operator can submit, follow and verify an investigation, and a second engineer can deploy, diagnose and recover the system using the documented versions and procedures.
 
 ## Phase 8 — Add cited runbooks and shadow evaluation
 

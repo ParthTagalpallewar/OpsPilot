@@ -208,7 +208,7 @@ Pick one row at a time. Imagine you are the engineer using the chat page.
 | A worker stops halfway through. | The job stays in PostgreSQL. A worker holds it for a limited time called a **lease**. Once that lease expires, another worker can take over. The old worker cannot save a late result over the new one. |
 | Your connection drops. | Progress events are saved. When the connection returns, the browser can catch up using the last event ID. |
 | You want to stop the investigation. | You can ask to cancel it. The worker checks whether it should continue. |
-| You picked the wrong time. | You can create a **revision**. It gets a new investigation ID and new windows. The earlier investigation keeps its own evidence and report, and active earlier work receives a cancellation request. |
+| You picked the wrong time. | Click **New investigation**, enter your question, and select the intended incident time before submitting. |
 
 **One more case deserves a closer look.** A tool returned no error-rate number. What can the report safely say?
 

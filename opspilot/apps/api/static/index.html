@@ -147,7 +147,7 @@
       .orbit i:nth-child(3) { top: 47%; left: 48%; width: 12px; height: 12px; }
       .panel { border: 1px solid var(--line); background: var(--surface); border-radius: 17px; box-shadow: var(--shadow); }
       .composer { padding: 19px; }
-      .composer label, .access-panel label, .revision-panel label { display: block; font-size: .85rem; font-weight: 730; }
+      .composer label, .access-panel label { display: block; font-size: .85rem; font-weight: 730; }
       textarea, input {
         width: 100%; min-width: 0; color: var(--ink); background: var(--canvas);
         border: 1px solid var(--line); border-radius: 9px; padding: 9px 10px;
@@ -222,9 +222,6 @@
         color: var(--accent); background: var(--soft); font-size: .78rem; font-weight: 720; overflow-wrap: anywhere;
       }
       .report-footer { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 17px; }
-      .revision-panel { width: 100%; margin-top: 3px; padding: 13px; border: 1px solid var(--line); border-radius: 10px; }
-      .revision-panel summary { font-weight: 690; }
-      .revision-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 11px 0; }
       #cancel { color: var(--error); }
       dialog {
         width: min(700px, calc(100% - 32px)); max-height: 82vh; color: var(--ink); background: var(--surface);
@@ -250,7 +247,6 @@
         .prompt-grid { grid-template-columns: 1fr; gap: 7px; }
         .prompt { min-height: 42px; padding: 9px 11px; }
         .composer, .report { padding: 14px; }
-        .revision-fields { grid-template-columns: 1fr; }
         .timeline { max-height: 280px; }
       }
       @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
@@ -296,22 +292,11 @@
               <div class="report-heading"><h2 id="report-title">Investigation report</h2></div>
               <div class="question-bubble" id="run-question" hidden><strong>You</strong><span id="run-question-text"></span></div>
               <p id="summary" role="status"></p>
-              <p class="muted" id="clarification-help" hidden>Name the service in your question, for example “Why did checkout fail?”</p>
+              <p class="muted" id="clarification-help" hidden>Choose New investigation and name the service in your question, for example “Why did checkout fail?”</p>
               <div id="evidence"></div>
               <p class="muted" id="limitations"></p>
               <div class="report-footer">
-                <button class="secondary" id="edit-question" type="button" hidden>Edit and retry</button>
                 <button class="secondary" id="cancel" type="button" hidden>Cancel investigation</button>
-                <details class="revision-panel" id="revision-box" hidden>
-                  <summary>Investigate a different time window</summary>
-                  <form id="revision-form">
-                    <div class="revision-fields">
-                      <label for="window-start">Window start (local time)<input id="window-start" type="datetime-local" required /></label>
-                      <label for="window-end">Window end (local time)<input id="window-end" type="datetime-local" required /></label>
-                    </div>
-                    <button class="secondary" type="submit">Create linked investigation</button>
-                  </form>
-                </details>
               </div>
             </section>
             <section class="panel composer" aria-label="Ask OpsPilot">
@@ -366,9 +351,7 @@
       const submit = document.querySelector("#submit");
       const message = document.querySelector("#message");
       const result = document.querySelector("#result");
-      const editQuestionButton = document.querySelector("#edit-question");
       const cancelButton = document.querySelector("#cancel");
-      const revisionBox = document.querySelector("#revision-box");
       const accessToken = document.querySelector("#access-token");
       const access = document.querySelector("#access");
       const question = document.querySelector("#question");
@@ -430,11 +413,6 @@
           question.focus();
         });
       });
-      editQuestionButton.addEventListener("click", () => {
-        question.value = document.querySelector("#run-question-text").textContent;
-        question.focus();
-        setMessage("");
-      });
       document.querySelector("#new-run").addEventListener("click", () => {
         activeStream?.controller.abort();
         activeStream = undefined;
@@ -445,6 +423,8 @@
         updateTimeLabel();
         result.hidden = true;
         welcome.hidden = false;
+        form.hidden = false;
+        sessionStorage.removeItem("opspilot-pending-submission");
         document.querySelector("#examples").hidden = false;
         for (const id of ["progress", "details"]) document.getElementById(id).replaceChildren();
         document.querySelector("#progress-empty").hidden = false;
@@ -497,6 +477,7 @@
         document.querySelector("#progress-empty").hidden = true;
       }
 
+      //opening connection for events...
       async function followRun(stream, progress) {
         const path = `/v1/investigations/${encodeURIComponent(stream.id)}/events`;
         while (!stream.controller.signal.aborted) {
@@ -510,6 +491,7 @@
               return;
             }
             if (!response.ok || !response.body) throw new Error("Progress stream unavailable");
+
             const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
             let pending = "";
             while (true) {
@@ -523,6 +505,7 @@
                 const id = lines.find((line) => line.startsWith("id: "));
                 const data = lines.find((line) => line.startsWith("data: "));
                 if (!id || !data || activeStream !== stream) continue;
+                //convert string id: 41 into 41
                 const cursor = Number(id.slice(4));
                 if (!Number.isSafeInteger(cursor) || cursor <= stream.cursor) continue;
                 const { stage, status, message: stepMessage, recorded_at } = JSON.parse(data.slice(6));
@@ -536,18 +519,26 @@
                 } catch {
                   // Streaming still works when browser storage is unavailable.
                 }
+                //!stream.terminal -> status of terminal is not in completed, failed, cancelled
+                //Is the status in this incoming event different from the status already on the page?
                 if (!stream.terminal && update.status !== runStatus) {
                   await refreshRun(stream.id, stream);
                 }
               }
             }
+            // The response ended. If we're still watching this run and it looked active,
+            // fetch its latest status in case it finished since the last event we saw.
             if (!stream.terminal && activeStream === stream) await refreshRun(stream.id, stream);
+            // A completed, failed, or cancelled run needs no further updates.
             if (stream.terminal) return;
           } catch (error) {
+            // Leaving the run can interrupt a pending read. Exit quietly in that case.
             if (stream.controller.signal.aborted) return;
             setMessage("Progress stream interrupted. Reconnecting…");
           }
+          // The user may have left while the final status request was in progress.
           if (stream.controller.signal.aborted) return;
+          // Wait 1.5 seconds before the outer loop reconnects using the last event ID.
           await new Promise((resolve) => setTimeout(resolve, 1500));
         }
       }
@@ -581,12 +572,12 @@
         const needsClarification = investigation.report?.outcome === "unsupported";
         result.hidden = false;
         welcome.hidden = true;
-        document.querySelector("#examples").hidden = !needsClarification;
+        form.hidden = true;
+        document.querySelector("#examples").hidden = true;
         document.querySelector("#report-title").textContent = needsClarification
           ? "Question needs clarification"
           : "Investigation report";
         document.querySelector("#clarification-help").hidden = !needsClarification;
-        editQuestionButton.hidden = !needsClarification || !investigation.question;
         document.querySelector("#details-empty").hidden = true;
         document.querySelector("#run-question").hidden = !investigation.question;
         document.querySelector("#run-question-text").textContent = investigation.question || "";
@@ -599,7 +590,6 @@
           progress.replaceChildren();
           document.querySelector("#progress-empty").hidden = false;
           for (const event of savedProgress.rows) appendProgress(progress, event);
-          revisionBox.open = false;
         }
         shownRunId = investigation.investigation_id;
         desiredRunId = shownRunId;
@@ -611,16 +601,8 @@
           );
         }
         setStatus(investigation.status, needsClarification ? "needs_clarification" : investigation.status);
-        if (investigation.revision !== undefined) addDetail("Revision", investigation.revision);
         if (investigation.attempt !== undefined && investigation.max_attempts !== undefined) {
           addDetail("Attempt", `${investigation.attempt} / ${investigation.max_attempts}`);
-        }
-        for (const revision of investigation.revisions || []) {
-          const link = document.createElement("a");
-          link.href = `/chat?investigation_id=${encodeURIComponent(revision.investigation_id)}`;
-          link.textContent = `Open revision ${revision.revision} (${revision.status})`;
-          link.className = "evidence";
-          addDetail("Linked investigation", "").append(link);
         }
         addDetail("Baseline", formatWindow(windows(investigation, "baseline")));
         addDetail("Incident", formatWindow(windows(investigation, "incident")));
@@ -651,15 +633,6 @@
         if (traceSearch?.first_sample_above_threshold) {
           addDetail("Focused trace search", formatWindow([traceSearch.start, traceSearch.end]));
         }
-        if (changedRun && investigation.incident_start && investigation.incident_end) {
-          const localInputValue = (value) => {
-            const date = new Date(value);
-            date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
-            return date.toISOString().slice(0, 16);
-          };
-          document.querySelector("#window-start").value = localInputValue(investigation.incident_start);
-          document.querySelector("#window-end").value = localInputValue(investigation.incident_end);
-        }
         if (investigation.anchor_source === "request_time") {
           addDetail("Time choice", "Using the time the request was submitted.");
         }
@@ -676,7 +649,6 @@
 
         const terminal = terminalStatuses.has(investigation.status);
         cancelButton.hidden = terminal || investigation.status === "cancel_requested";
-        revisionBox.hidden = needsClarification;
         if (activeStream?.id !== investigation.investigation_id) {
           activeStream?.controller.abort();
           activeStream = { id: investigation.investigation_id, ...savedProgress, terminal, controller: new AbortController() };
@@ -753,13 +725,18 @@
 
       async function refreshRun(id, expectedStream = null) {
         try {
+          // Fetch a snapshot of this investigation, including its status and any saved report.
           const response = await apiFetch(
             `/v1/investigations/${encodeURIComponent(id)}`
           );
+          // A failed HTTP status (such as 404) still produces a response. Handle it below.
           if (!response.ok) throw new Error("Could not reload this investigation.");
           const saved = await response.json();
+          // The user may have switched runs while we waited. Only display the selected run.
+          // If an SSE follower requested this refresh, it must still be the active follower.
           if (desiredRunId === id && (!expectedStream || activeStream === expectedStream)) show(saved);
         } catch (error) {
+          // Keep an error from a previous investigation off the current investigation's page.
           if (desiredRunId === id) setMessage(error.message, true);
         }
       }
@@ -783,59 +760,9 @@
         }
       });
 
-      document.querySelector("#revision-form").addEventListener("submit", async (event) => {
-        event.preventDefault();
-        if (!shownRunId) return;
-        const id = shownRunId;
-        const start = new Date(document.querySelector("#window-start").value);
-        const end = new Date(document.querySelector("#window-end").value);
-        if (start >= end) {
-          setMessage("Choose a window end after its start.", true);
-          return;
-        }
-        const body = JSON.stringify({
-          window_start: start.toISOString(),
-          window_end: end.toISOString(),
-        });
-        const storageKey = "opspilot-pending-revision";
-        const pending = JSON.parse(sessionStorage.getItem(storageKey) || "null");
-        const key = pending?.parent === id && pending.body === body
-          ? pending.key
-          : crypto.randomUUID();
-        sessionStorage.setItem(storageKey, JSON.stringify({
-          parent: id,
-          key,
-          body,
-        }));
-        try {
-          const response = await apiFetch(
-            `/v1/investigations/${encodeURIComponent(id)}/revisions`,
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "Idempotency-Key": key,
-              },
-              body,
-            }
-          );
-          const payload = await response.json();
-          if (!response.ok) {
-            sessionStorage.removeItem(storageKey);
-            throw new Error(payload.detail || "Could not revise window.");
-          }
-          sessionStorage.removeItem(storageKey);
-          if (desiredRunId !== id) return;
-          setMessage("Linked investigation created.");
-          show(payload);
-          await refreshRun(payload.investigation_id);
-        } catch (error) {
-          if (desiredRunId === id) setMessage(error.message, true);
-        }
-      });
-
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
+        // handle password if not provided
         if (!appliedToken) {
           access.open = true;
           accessToken.focus();
@@ -872,6 +799,8 @@
           const payload = await response.json();
           if (!response.ok) {
             sessionStorage.removeItem("opspilot-pending-submission");
+
+            //handle invalid password
             if (response.status === 401) {
               appliedToken = "";
               access.dataset.filled = "false";
@@ -885,6 +814,7 @@
           }
           sessionStorage.removeItem("opspilot-pending-submission");
           setMessage("Investigation accepted.");
+          //check this for events
           show(payload);
           form.reset();
           updateTimeLabel();
@@ -900,6 +830,8 @@
       });
 
       if (desiredRunId) {
+        form.hidden = true;
+        document.querySelector("#examples").hidden = true;
         access.open = true;
         setMessage("Enter your password to load the saved investigation.");
       }

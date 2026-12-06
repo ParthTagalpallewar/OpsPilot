@@ -3,7 +3,7 @@
 import json
 import os
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
@@ -19,22 +19,15 @@ from opspilot.investigation_states import InvestigationStatus
 from opspilot.investigations import (
     IdempotencyConflict,
     InvestigationStore,
-    RunNotFound,
 )
 from opspilot.telemetry import configure_tracing, instrument
-from opspilot.time_window import ResolvedWindow, resolve_window
+from opspilot.time_window import resolve_window
 
 
 class ChatPayload(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     question: str = Field(min_length=1, max_length=10_000)
     occurred_at: AwareDatetime | None = None
-
-
-class RevisionPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    window_start: AwareDatetime
-    window_end: AwareDatetime
 
 
 def create_app(
@@ -165,6 +158,8 @@ def create_app(
         investigation = store.get(str(investigation_id))
         if not investigation:
             raise HTTPException(404, "Investigation not found")
+
+        # if its just ask for events after certain event-id ---- fetch them and return 
         cursor = last_event_id
         if not accept or "text/event-stream" not in accept:
             return store.events_after(str(investigation_id), cursor)
@@ -209,15 +204,20 @@ def create_app(
                     }:
                         break
                     while True:
+                        #check if we have new event.
                         notice = next(
                             listener.notifies(timeout=heartbeat_seconds, stop_after=1),
                             None,
                         )
+                        #no new event then check again 
                         if notice is None:
                             yield ": keep-alive\n\n"
                             break
+                        #if we have new event, then break so that outer loop can send that...
                         if notice.payload == str(investigation_id):
                             break
+
+                        #we have event, but not for current-investigation.
             finally:
                 if listener is not None:
                     listener.close()
@@ -237,53 +237,6 @@ def create_app(
         if not document:
             raise HTTPException(404, "Investigation not found")
         return document
-
-    @app.post("/v1/investigations/{investigation_id}/revisions", status_code=202)
-    def revise_window(
-        investigation_id: UUID,
-        payload: RevisionPayload,
-        principal: Annotated[str, Depends(require_password)],
-        http_response: Response,
-        idempotency_key: Annotated[
-            str, Header(alias="Idempotency-Key", min_length=8, max_length=128)
-        ],
-    ):
-        received = datetime.now(UTC)
-        start = payload.window_start.astimezone(UTC)
-        end = payload.window_end.astimezone(UTC)
-        lag = int(os.environ.get("OPSPILOT_INGESTION_LAG_SECONDS", "120"))
-        if start >= end:
-            raise HTTPException(422, "Window start must be before window end")
-        duration = end - start
-        if duration < timedelta(seconds=1) or duration > timedelta(hours=1):
-            raise HTTPException(422, "Window duration must be 1 second to 1 hour")
-        if end > received - timedelta(seconds=lag):
-            raise HTTPException(422, "The requested window is not queryable yet")
-        window = ResolvedWindow(
-            anchor_at=end,
-            anchor_source="explicit_time",
-            requested_start=start,
-            requested_end=end,
-            incident_start=start,
-            incident_end=end,
-            baseline_start=start - duration,
-            baseline_end=start,
-            ingestion_lag_seconds=lag,
-        )
-        try:
-            document, created = store.create_revision(
-                str(investigation_id), principal, idempotency_key, window
-            )
-        except RunNotFound:
-            raise HTTPException(404, "Investigation not found") from None
-        except IdempotencyConflict:
-            raise HTTPException(
-                409, "Idempotency key was already used with different input"
-            ) from None
-        http_response.headers["Location"] = (
-            f"/v1/investigations/{document['investigation_id']}"
-        )
-        return document | {"created": created}
 
     return app
 

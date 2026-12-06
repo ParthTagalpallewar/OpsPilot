@@ -19,6 +19,9 @@ dependencies = [
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.3.9"]
+embeddings = [
+    "fastembed==0.9.1",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.9,<0.14.0"]
